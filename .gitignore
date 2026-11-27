@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 .env
 .omc/
+.pytest_cache/
+dist/
+*.egg-info/
+.dragonfleet/

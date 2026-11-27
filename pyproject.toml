@@ -1,10 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "piston"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.29.0",
     "torch>=2.11.0",
 ]
+
+[project.scripts]
+dyno = "dyno.cli:main"
+
+[project.optional-dependencies]
+plot = [
+    "matplotlib>=3.11.2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dyno"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
@@ -13,3 +32,9 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
+
+[dependency-groups]
+dev = [
+    "matplotlib>=3.11.2",
+    "pytest>=9.2.0",
+]

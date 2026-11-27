@@ -1,0 +1,20 @@
+{"id": "p01", "messages": [{"role": "user", "content": "Explain in detail how a transformer processes a sentence."}], "max_tokens": 128}
+{"id": "p02", "messages": [{"role": "user", "content": "Write a long, detailed explanation of the history of the printing press. Cover background, key ideas, and examples."}], "max_tokens": 128}
+{"id": "p03", "messages": [{"role": "user", "content": "Describe how to bake sourdough bread from scratch. Be thorough and do not stop early."}], "max_tokens": 128}
+{"id": "p04", "messages": [{"role": "user", "content": "Please give me a comprehensive walkthrough of the water cycle, with numbered steps or sections where useful."}], "max_tokens": 128}
+{"id": "p05", "messages": [{"role": "user", "content": "Write a long, vivid story: about a lighthouse keeper who finds a message in a bottle."}], "max_tokens": 128}
+{"id": "p06", "messages": [{"role": "user", "content": "Write a long, detailed explanation of how TCP congestion control works. Cover background, key ideas, and examples."}], "max_tokens": 128}
+{"id": "p07", "messages": [{"role": "user", "content": "Describe steps to plan a week-long hiking trip. Be thorough and do not stop early."}], "max_tokens": 128}
+{"id": "p08", "messages": [{"role": "user", "content": "Please give me a comprehensive walkthrough of why the sky is blue and sunsets are red, with numbered steps or sections where useful."}], "max_tokens": 128}
+{"id": "p09", "messages": [{"role": "user", "content": "Write a long, vivid story: about a robot learning to paint."}], "max_tokens": 128}
+{"id": "p10", "messages": [{"role": "user", "content": "Write a long, detailed explanation of how photosynthesis converts light into chemical energy. Cover background, key ideas, and examples."}], "max_tokens": 128}
+{"id": "p11", "messages": [{"role": "user", "content": "Describe how a bill becomes law. Be thorough and do not stop early."}], "max_tokens": 128}
+{"id": "p12", "messages": [{"role": "user", "content": "Please give me a comprehensive walkthrough of the causes and effects of the French Revolution, with numbered steps or sections where useful."}], "max_tokens": 128}
+{"id": "p13", "messages": [{"role": "user", "content": "Explain in detail how to set up a personal budget."}], "max_tokens": 128}
+{"id": "p14", "messages": [{"role": "user", "content": "Write a long, detailed explanation of how vaccines train the immune system. Cover background, key ideas, and examples."}], "max_tokens": 128}
+{"id": "p15", "messages": [{"role": "user", "content": "Write a long, vivid story: about two rival chefs forced to share a kitchen."}], "max_tokens": 128}
+{"id": "p16", "messages": [{"role": "user", "content": "Please give me a comprehensive walkthrough of how a CPU executes an instruction, with numbered steps or sections where useful."}], "max_tokens": 128}
+{"id": "p17", "messages": [{"role": "user", "content": "Explain in detail steps to learn a new language efficiently."}], "max_tokens": 128}
+{"id": "p18", "messages": [{"role": "user", "content": "Write a long, detailed explanation of how plate tectonics shapes continents. Cover background, key ideas, and examples."}], "max_tokens": 128}
+{"id": "p19", "messages": [{"role": "user", "content": "Describe the pros and cons of remote work. Be thorough and do not stop early."}], "max_tokens": 128}
+{"id": "p20", "messages": [{"role": "user", "content": "Please give me a comprehensive walkthrough of how neural networks learn through backpropagation, with numbered steps or sections where useful."}], "max_tokens": 128}

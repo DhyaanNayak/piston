@@ -1,0 +1,144 @@
+import asyncio
+import json
+import subprocess
+import sys
+import time
+
+import pytest
+
+from conftest import fake_server
+from dyno import DynoError, load_prompts, run_load, write_run
+from dyno.cli import main
+
+PROMPTS = [{"id": f"p{i}", "messages": [{"role": "user", "content": str(i)}], "max_tokens": 9} for i in range(3)]
+
+
+def run(**kw):
+    async def go():
+        async with fake_server(**kw.pop("srv")) as srv:
+            res = await run_load(srv.base_url, "m", PROMPTS, sample_vram=False, **kw)
+            return srv, res
+    return asyncio.run(go())
+
+
+def test_closed_loop_concurrency_and_count():
+    srv, res = run(srv=dict(delay=0.02), concurrency=4, num_requests=12)
+    assert srv.max_in_flight == 4
+    assert srv.total_requests == 12 + 4 and res["priming_requests"] == 4 and len(res["requests"]) == 12
+    assert [r["prompt_id"] for r in res["requests"]] == [f"p{i % 3}" for i in range(12)]
+    assert {r["client_id"] for r in res["requests"]} == {0, 1, 2, 3}
+
+
+def test_warmup_excluded():
+    srv, res = run(srv={}, concurrency=2, num_requests=5, warmup=3)
+    assert srv.total_requests == 3 + 2 + 5
+    assert len(res["requests"]) == 5 and res["summary"]["n_ok"] == 5 and res["warmup_requests"] == 3
+
+
+def test_errors_recorded_not_fatal():
+    srv, res = run(srv=dict(fail=True, healthy_first=2), concurrency=2, num_requests=4)
+    s = res["summary"]
+    assert (s["n_ok"], s["n_errors"], s["total_output_tokens"]) == (0, 4, 0)
+    assert s["ttft_s"]["p50"] is None and all(r["error"] for r in res["requests"])
+
+
+def test_max_tokens_override_and_json_roundtrip(tmp_path):
+    srv, res = run(srv={}, concurrency=1, num_requests=2, max_tokens=33, engine="fake")
+    assert {b["max_tokens"] for b in srv.bodies} == {33}
+    for k in ["schema_version", "engine", "model", "base_url", "concurrency", "num_requests", "warmup_requests",
+              "max_tokens", "temperature", "prompts_sha256", "git_commit", "git_dirty", "started_at",
+              "wall_time_s", "peak_vram_mib", "requests", "summary"]:
+        assert k in res
+    for k in ["n_ok", "n_errors", "total_output_tokens", "throughput_tok_s", "ttft_s", "e2e_s", "stream_tok_s",
+              "token_count_sources"]:
+        assert k in res["summary"]
+    assert res["peak_vram_mib"] is None
+    path = write_run(res, tmp_path)
+    assert path.name.startswith("fake_c01_") and path.suffix == ".json"
+    assert json.loads(path.read_text()) == json.loads(json.dumps(res))
+
+
+def test_packaged_prompts():
+    ps = load_prompts(None)
+    assert len(ps) == 20 and all(p["max_tokens"] == 128 for p in ps)
+    assert len({p["id"] for p in ps}) == 20
+
+
+def test_cli_run_then_plot(tmp_path, capsys):
+    async def go():
+        async with fake_server() as srv:
+            return await asyncio.to_thread(
+                main, ["run", "--base-url", srv.base_url, "--model", "m", "--engine", "fake",
+                       "--concurrency", "1,2", "--requests", "4", "--warmup", "1", "--no-vram",
+                       "--out", str(tmp_path / "res")])
+    assert asyncio.run(go()) == 0
+    assert "fake" in capsys.readouterr().out
+    assert len(list((tmp_path / "res").glob("fake_c*.json"))) == 2
+    assert main(["plot", str(tmp_path / "res"), "-o", str(tmp_path / "plots")]) == 0
+    for n in ["throughput_vs_concurrency.png", "ttft_p50_vs_concurrency.png"]:
+        assert (tmp_path / "plots" / n).stat().st_size > 0
+
+
+def test_import_leaves_matplotlib_and_torch_out():
+    out = subprocess.run([sys.executable, "-c",
+                          "import sys, dyno; print('matplotlib' in sys.modules, 'torch' in sys.modules)"],
+                         capture_output=True, text=True, check=True).stdout.split()
+    assert out == ["False", "False"]
+
+
+def test_warmup_excluded_from_wall_time():
+    srv, res = run(srv=dict(slow_first=2, slow_delay=0.6), concurrency=1, num_requests=3, warmup=1)
+    assert res["wall_time_s"] < 0.6  # priming and warm-up both slow; neither counted
+
+
+def test_default_requests():
+    _, res = run(srv=dict(n_chunks=1), concurrency=1, num_requests=None)
+    assert res["num_requests"] == 40 and len(res["requests"]) == 40
+    _, res = run(srv=dict(n_chunks=1), concurrency=12, num_requests=None)
+    assert res["num_requests"] == 48
+
+
+def test_junk_chunk_requests_do_not_abort_run():
+    _, res = run(srv=dict(junk="[1]", healthy_first=2), concurrency=2, num_requests=4)
+    assert res["summary"]["n_errors"] == 4 and len(res["requests"]) == 4
+
+
+def test_fail_fast_raises_dynoerror():
+    with pytest.raises(DynoError, match="500"):
+        run(srv=dict(fail=True), concurrency=2, num_requests=4)
+    with pytest.raises(DynoError, match="warm-up"):
+        run(srv=dict(fail=True), concurrency=1, num_requests=4, warmup=1)
+
+
+def test_invalid_args():
+    with pytest.raises(ValueError):
+        run(srv={}, concurrency=0, num_requests=4)
+    with pytest.raises(ValueError):
+        run(srv={}, concurrency=1, num_requests=0)
+
+
+def test_bad_prompts_file_names_line(tmp_path):
+    good = json.dumps(PROMPTS[0])
+    f = tmp_path / "p.jsonl"
+    f.write_text(good + "\n" + json.dumps({"id": "x", "messages": []}) + "\n")
+    with pytest.raises(ValueError, match="line 2"):
+        load_prompts(f)
+    f.write_text(good + "\n\n" + json.dumps({**PROMPTS[0], "max_tokens": 0}) + "\n")
+    with pytest.raises(ValueError, match="line 3"):
+        load_prompts(f)
+
+
+def test_cli_dead_port_returns_2(tmp_path, capsys):
+    rc = main(["run", "--base-url", "http://127.0.0.1:1/v1", "--model", "m", "--engine", "x", "--concurrency", "1",
+               "--warmup", "0", "--no-vram", "--out", str(tmp_path)])
+    assert rc == 2 and "error:" in capsys.readouterr().err
+
+
+def test_cli_warns_on_low_requests(tmp_path, capsys):
+    async def go():
+        async with fake_server(n_chunks=1) as srv:
+            return await asyncio.to_thread(
+                main, ["run", "--base-url", srv.base_url, "--model", "m", "--engine", "w", "--concurrency", "4",
+                       "--requests", "4", "--warmup", "0", "--no-vram", "--out", str(tmp_path)])
+    assert asyncio.run(go()) == 0
+    assert "warning" in capsys.readouterr().err
