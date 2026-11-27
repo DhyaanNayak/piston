@@ -88,8 +88,8 @@ def _git(*args: str) -> str | None:
 
 
 def collect_git_info() -> dict:
-    """git_dirty is None when unknown."""
-    status = _git("status", "--porcelain")
+    """git_dirty is None when unknown. Output under results/ is data, not code, so it never counts as dirty."""
+    status = _git("status", "--porcelain", "--", ".", ":(exclude,top)results")
     return {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": None if status is None else bool(status)}
 
 
