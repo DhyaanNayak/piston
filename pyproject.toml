@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 dyno = "dyno.cli:main"
+piston = "piston.server:main"
 
 [project.optional-dependencies]
 plot = [
@@ -21,6 +22,9 @@ plot = [
 # does not pull in torch.
 engine = [
     "torch>=2.11.0",
+    "transformers>=4.50",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -28,6 +32,7 @@ packages = ["src/dyno", "src/piston"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["gpu: needs torch, CUDA and the cached model; skipped when unavailable"]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
