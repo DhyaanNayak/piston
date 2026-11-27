@@ -121,14 +121,16 @@ async def run_load(
         raise ValueError("num_requests must be >= 1")
     limits = httpx.Limits(max_connections=concurrency + 1, max_keepalive_connections=concurrency + 1)
 
+    def max_tokens_for(p: dict) -> int:
+        return max_tokens if max_tokens is not None else p.get("max_tokens", FALLBACK_MAX_TOKENS)
+
     async def one(client: httpx.AsyncClient, i: int, client_id: int, t0: float) -> RequestResult:
         p = prompts[i % len(prompts)]
-        mt = max_tokens if max_tokens is not None else p.get("max_tokens", FALLBACK_MAX_TOKENS)
         return await stream_chat(
             client, base_url, model, p["messages"],
-            max_tokens=mt, temperature=TEMPERATURE, t0=t0,
+            max_tokens=max_tokens_for(p), temperature=TEMPERATURE, t0=t0,
             prompt_id=p["id"], client_id=client_id, api_key=api_key,
-        )  # fmt: skip
+        )
 
     info = git_info if git_info is not None else collect_git_info()
     started_at = datetime.now(timezone.utc).isoformat()
@@ -146,19 +148,15 @@ async def run_load(
             primed = await asyncio.gather(*(one(client, c, c, time.perf_counter()) for c in range(concurrency)))
             _fail_fast("priming", list(primed))
             t0 = time.perf_counter()
-            tasks = [asyncio.create_task(worker(client, c, t0)) for c in range(concurrency)]
-            try:
-                await asyncio.gather(*tasks)
-            except BaseException:
-                for t in tasks:
-                    t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
+            async with asyncio.TaskGroup() as tg:
+                for c in range(concurrency):
+                    tg.create_task(worker(client, c, t0))
             wall = time.perf_counter() - t0
     peak = sampler.peak_mib if sampler else None
 
     results.sort(key=lambda x: x[0])
     rs = [r for _, r in results]
+    limits_used = {max_tokens_for(p) for p in prompts}
     return {
         "schema_version": SCHEMA_VERSION,
         "engine": engine,
@@ -168,7 +166,7 @@ async def run_load(
         "num_requests": num_requests,
         "warmup_requests": warmup,
         "priming_requests": concurrency,
-        "max_tokens": max_tokens,
+        "max_tokens": limits_used.pop() if len(limits_used) == 1 else None,  # None: varies per prompt
         "temperature": TEMPERATURE,
         "prompts_sha256": _prompts_sha256(prompts),
         "git_commit": info["git_commit"],

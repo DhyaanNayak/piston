@@ -8,7 +8,6 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.29.0",
-    "torch>=2.11.0",
 ]
 
 [project.scripts]
@@ -18,9 +17,14 @@ dyno = "dyno.cli:main"
 plot = [
     "matplotlib>=3.11.2",
 ]
+# The inference engine (src/piston). Kept out of the base install so that importing dyno, as lyrebird does,
+# does not pull in torch.
+engine = [
+    "torch>=2.11.0",
+]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/dyno"]
+packages = ["src/dyno", "src/piston"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

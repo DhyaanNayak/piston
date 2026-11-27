@@ -44,7 +44,7 @@ def test_errors_recorded_not_fatal():
 
 def test_max_tokens_override_and_json_roundtrip(tmp_path):
     srv, res = run(srv={}, concurrency=1, num_requests=2, max_tokens=33, engine="fake")
-    assert {b["max_tokens"] for b in srv.bodies} == {33}
+    assert {b["max_tokens"] for b in srv.bodies} == {33} and res["max_tokens"] == 33
     for k in ["schema_version", "engine", "model", "base_url", "concurrency", "num_requests", "warmup_requests",
               "max_tokens", "temperature", "prompts_sha256", "git_commit", "git_dirty", "started_at",
               "wall_time_s", "peak_vram_mib", "requests", "summary"]:
@@ -56,6 +56,19 @@ def test_max_tokens_override_and_json_roundtrip(tmp_path):
     path = write_run(res, tmp_path)
     assert path.name.startswith("fake_c01_") and path.suffix == ".json"
     assert json.loads(path.read_text()) == json.loads(json.dumps(res))
+
+
+def test_run_records_per_prompt_max_tokens():
+    _, res = run(srv={}, concurrency=1, num_requests=1)
+    assert res["max_tokens"] == 9
+    mixed = PROMPTS + [{**PROMPTS[0], "id": "long", "max_tokens": 50}]
+    res = asyncio.run(_run_with(mixed))
+    assert res["max_tokens"] is None
+
+
+async def _run_with(prompts):
+    async with fake_server() as srv:
+        return await run_load(srv.base_url, "m", prompts, concurrency=1, num_requests=1, sample_vram=False)
 
 
 def test_packaged_prompts():

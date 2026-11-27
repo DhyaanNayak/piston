@@ -6,4 +6,4 @@ from .metrics import percentile, request_metrics, summarize
 __all__ = [
     "RequestResult", "DynoError", "collect_git_info", "stream_chat", "run_load", "write_run", "load_prompts",
     "percentile", "request_metrics", "summarize",
-]  # fmt: skip
+]

@@ -211,4 +211,5 @@ nothing restarted.
 - **Peak VRAM** is whole-GPU usage sampled once per second, so it includes the desktop (about 750 MiB) and can miss
   short peaks.
 - **Warm-up reuses the measured prompts**, which will favour engines with prefix caching in Milestone 5.
-- **`torch` is a hard dependency** of the package that lyrebird will import for timing.
+- **`torch` was a hard dependency** of the package that lyrebird imports for timing. Fixed after the milestone:
+  it moved to the `engine` extra, so the base install is the harness and `httpx` only.

@@ -958,10 +958,12 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
-    { name = "torch" },
 ]
 
 [package.optional-dependencies]
+engine = [
+    { name = "torch" },
+]
 plot = [
     { name = "matplotlib" },
 ]
@@ -976,9 +978,9 @@ dev = [
 requires-dist = [
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "matplotlib", marker = "extra == 'plot'", specifier = ">=3.11.2" },
-    { name = "torch", specifier = ">=2.11.0", index = "https://download.pytorch.org/whl/cu128" },
+    { name = "torch", marker = "extra == 'engine'", specifier = ">=2.11.0", index = "https://download.pytorch.org/whl/cu128" },
 ]
-provides-extras = ["plot"]
+provides-extras = ["plot", "engine"]
 
 [package.metadata.requires-dev]
 dev = [

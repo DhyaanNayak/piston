@@ -6,10 +6,9 @@ import asyncio
 import sys
 from pathlib import Path
 
-from .load import DynoError, collect_git_info, load_prompts, run_load, write_run
+from .load import REQUESTS_PER_WORKER, DynoError, collect_git_info, load_prompts, run_load, write_run
 
 DEFAULT_CONCURRENCY = "1,2,4,8,16,32"
-MIN_REQUESTS_PER_WORKER = 3  # warn when --requests is below this multiple of concurrency
 DEFAULT_WARMUP = 3
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_OUT_ROOT = "results"
@@ -50,14 +49,14 @@ def _cmd_run(a: argparse.Namespace) -> int:
     failed = False
     print(HEADER)
     for i, c in enumerate(levels):
-        if a.requests is not None and a.requests < MIN_REQUESTS_PER_WORKER * c:
-            _warn(f"--requests {a.requests} < {MIN_REQUESTS_PER_WORKER} x concurrency {c}; tail effects dominate")
+        if a.requests is not None and a.requests < REQUESTS_PER_WORKER * c:
+            _warn(f"--requests {a.requests} < {REQUESTS_PER_WORKER} x concurrency {c}; tail effects dominate")
         run = asyncio.run(
             run_load(
                 a.base_url, a.model, prompts, concurrency=c, num_requests=a.requests,
                 max_tokens=a.max_tokens, warmup=a.warmup if i == 0 else 0, engine=a.engine,
                 timeout=a.timeout, api_key=a.api_key, sample_vram=not a.no_vram, git_info=info,
-            )  # fmt: skip
+            )
         )
         write_run(run, out)
         print(_row(run), flush=True)
