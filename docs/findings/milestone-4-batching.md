@@ -49,9 +49,10 @@ code review, D to F from writing tests, G to I from the benchmark.
 | D | NaN logits into `torch.multinomial` poison the whole CUDA context | Writing the per-row failure test | Fixed: screen non-finite rows before sampling |
 | E | A seed does not reproduce across batch layouts in fp16 | Seeded-sampling test failed at token 18 | Documented; test runs in fp32 |
 | F | Two test mistakes: a memory check broken by a one-off 9.1 MiB allocation, and a test that missed its own mutation | Running tests alone; mutation check | Fixed |
-| G | Prefilling newcomers stalls running streams: worst gap 663 ms at c16 | Gaps computed from dyno chunk times | Measured; chunked prefill is the follow-up |
+| G | Prefilling newcomers stalls running streams: worst gap 663 ms at c16 | Gaps computed from dyno chunk times | Fixed in 56bcba7 by batched admission: c16 worst gap 494 to 86 ms, throughput +30% (same session). c32 not measured |
 | H | c1 is 5% slower than M3 (30.3 against 32.0 tok/s) | Benchmark | Within noise; forward pass ruled out by A/B; rest unexplained |
 | I | The machine stayed in its slow phase all session | M3's same-session numbers below its earlier baseline | Only same-session comparisons used |
+| J | Review of the G fix: 3 MAJOR (burst passed the queue cap, disconnect lagged until GC, lost terminal event), a 2 MB cache leak, a per-token GPU sync | Review, a memory test, perf review | Fixed before commit; one test still weak |
 
 ## Predictions from Milestone 3, checked
 
@@ -232,14 +233,53 @@ in groups. `_admit` prefills every waiting request that fits, one at a time at 3
 decode step. Running rows wait for all of them: about 16 x 35 ms = 560 ms in the worst case, close to the 663 ms
 measured. The same queue explains TTFT p50 of 0.33 to 0.37 s at c16.
 
-**Not fixed in this milestone.** Options:
+**Options considered** (history, written before the fix):
 - cap prefills per turn (fairer gaps, slower admission);
 - batch the newcomers' prefills together (one forward for several prompts; `prefill_batch` already takes a batch);
 - *chunked prefill*, the plan's stretch goal: split prompts into chunks and run them in the same forward as the
   running rows' decode tokens.
 
-The in-engine `decode_step_s` does not include this stall, so per-token latency from the server log understates it.
+The in-engine `decode_step_s` did not include this stall, so per-token latency from the server log understated it.
 dyno's chunk times are the right measure.
+
+**Fix (56bcba7, 2026-11-28).** The second option. The continuous scheduler now prefills all admissible newcomers of
+a turn in one left-padded forward, capped by `--max-prefill-tokens` (default 2048 padded tokens, counted as rows x
+longest prompt). If the group forward fails, each prompt is retried alone with the RNG state restored, so one bad
+prompt does not fail its neighbours. The same commit adds `Sequence.token_gap_s` and `token_gap_ms_max` in the
+"request done" log, so the server log now shows the stall that `decode_step_s` hid. Also in the commit: the server
+answers 503 with `Retry-After` when in-flight requests reach `max_batch + --max-queue` (default 64; serial engine:
+1 + `max_queue`) (see J).
+
+Same-session result: fix 56bcba7 and M4 d726906 run back to back, `git_dirty` false, 0 errors, server restarted
+before every run, mean of 3 runs per level. The machine was in its **fast** phase this time (finding I was the slow
+one), so absolute numbers are higher than the tables above. Compare only within this table.
+
+| c | Commit | Throughput tok/s (runs) | TTFT p50 | Gap p50 / p99 / worst | Median per-request worst gap |
+|---|---|---|---|---|---|
+| 1 | fix 56bcba7 | 40.6 (41.3 / 41.5 / 38.9) | 29 ms | 24.0 / 41.8 / 51.6 ms | 40.0 ms |
+| 1 | M4 d726906 | 39.7 (38.9 / 40.7 / 39.6) | 29 ms | 24.0 / 45.6 / 52.3 ms | 42.1 ms |
+| 4 | fix 56bcba7 | 151.5 (143.5 / 172.2 / 138.8) | 66 ms | 27.2 / 39.9 / 72.1 ms | 49.8 ms |
+| 4 | M4 d726906 | 148.1 (156.4 / 143.3 / 144.7) | 83 ms | 27.3 / 35.2 / 124.3 ms | 67.3 ms |
+| 16 | fix 56bcba7 | 591.6 (555.2 / 610.5 / 609.1) | 99 ms | 25.1 / 34.1 / 86.1 ms | 50.3 ms |
+| 16 | M4 d726906 | 456.0 (465.1 / 475.1 / 427.9) | 272 ms | 30.3 / 65.1 / 493.9 ms | 262.7 ms |
+
+Commands: `scripts/bench_piston.sh <logs> results/piston-m4fix` at 56bcba7, then `... results/piston-m4-session2` at
+d726906. Gaps: `python3 scripts/gap_summary.py results/piston-m4fix results/piston-m4-session2` (the same script
+reproduces the original table above from `results/piston-m4`: c16 worst 663.5, median 340.5).
+
+- **c16:** throughput +30% (591.6 against 456.0), well outside the 10.8% run-to-run rule. Worst gap 494 to 86 ms,
+  TTFT p50 272 to 99 ms. Running rows no longer sit idle through 16 serial prefills: one group forward costs about
+  one prefill.
+- **c1, c4:** throughput within noise (40.6 against 39.7; 151.5 against 148.1). Expected: at c1 a group is one row.
+  c4 worst gap 124 to 72 ms.
+- **Prediction held.** The perf reviewer predicted a c16 worst gap of 70 to 110 ms; measured 86.1. The arithmetic
+  above (stall is about newcomers x 35 ms) is confirmed in reverse: 16 prefills now cost about one.
+- **What remains.** The worst gap is still about 2 to 3 decode steps: one group prefill plus the step, or a burst
+  split over two turns because arrivals are spread over a few milliseconds. At cold start the first arrival wakes the
+  idle scheduler and is prefilled alone (perf review, MINOR, not fixed).
+- **Not covered.** c32 was not measured. The defaults admit 32 rows, and 32 x 55 = 1760 padded tokens fits one
+  forward, but a forward that size may leave the launch-bound regime, so the stall there is unmeasured. Left for M5.
+  The fp16 seed limit (E) is unchanged by design.
 
 **Concept.** Continuous batching trades a little tail latency for a lot of throughput. A prefill is a different kind
 of work from a decode step (many tokens at once against one), and scheduling the two together is the main design
@@ -271,6 +311,27 @@ was 36.6 tok/s, from the same machine's fast phase. Every number in this doc is 
 values sit about 10 to 15% below what the machine can do. M4 and M3 were measured back to back, 16 and 38 minutes
 long, so the ratios hold. The lesson from M3 finding I was applied: no cross-session comparison is claimed.
 
+## J. Review of the G fix
+
+Review of the first draft of 56bcba7 found three MAJOR problems, plus two found by a memory test and a perf review.
+
+1. **The queue cap let a whole burst through.** Stream requests incremented the in-flight counter only after the
+   handler returned, so a burst of requests all saw a low count. *Concept:* a `StreamingResponse` body runs after the
+   handler returns, so state must be reserved in the handler and released exactly once.
+2. **Disconnect did not stop the job.** The inner generator was never closed, so cancel and the counter lagged until
+   garbage collection. Fix: `run_job` is closed with `aclosing`. *Concept:* closing an async generator is what runs
+   its cleanup; dropping the reference only does so whenever the GC gets to it.
+3. **Lost terminal event.** Jobs already taken off the queue got no final event if building their batch rows raised,
+   so the client waited forever. *Concept:* every job needs exactly one terminal event on every path (finding A).
+4. **A logged exception leaked about 2 MB of KV caches.** A traceback pins the frames it passed through, so the
+   `_admit` frame and its `newcomers` list stayed alive. Found by a memory test. Fix: keep caches out of that frame
+   and clear the list in place.
+5. **Per-token sync.** The draft timed token gaps with `runner._now()`, which calls `torch.cuda.synchronize` per token
+   per row (perf review). Now `time.perf_counter`; the gap needs wall time, not GPU completion.
+
+**Test weakness (follow-up).** `test_stream_disconnect_sets_cancelled_without_gc` still passes with `aclosing`
+removed (mutation checked), so it does not prove fix 2. Same lesson as F.
+
 ## Still unexplained
 
 - **The c1 gap to M3** (H): forward ruled out; the rest is a guess.
@@ -284,7 +345,7 @@ long, so the ratios hold. The lesson from M3 finding I was applied: no cross-ses
 - Prefix caching would help little with dyno's prompts: prefill is 30 to 40 ms and launch-bound, the same as one
   decode step. Speculative decoding attacks the launch-bound step directly. It needs a draft model, and the
   per-stream rate it improves is the number that fell with batching (31 to 23 tok/s).
-- Fix G before comparing against vLLM at c16. vLLM uses chunked prefill, and a 663 ms worst gap would be an unfair
-  disadvantage.
+- ~~Fix G before comparing against vLLM at c16.~~ Done (56bcba7): c16 worst gap 86 ms. Caveat: c32 is unmeasured
+  (32 rows x 55 tokens is one 1760-token forward, which may not be launch-bound); measure it first in M5.
 - Run vLLM, llama.cpp and piston in the same session, one engine at a time (findings I here and in M3).
 - Fairness for the comparison: same prompts, `max_tokens` 128, fp16, restart before every level.
