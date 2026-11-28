@@ -6,7 +6,7 @@ import asyncio
 import sys
 from pathlib import Path
 
-from .load import REQUESTS_PER_WORKER, DynoError, collect_git_info, load_prompts, run_load, write_run
+from .load import REQUESTS_PER_WORKER, DynoError, collect_git_info, load_prompts, prompt_file_info, run_load, write_run
 
 DEFAULT_CONCURRENCY = "1,2,4,8,16,32"
 DEFAULT_WARMUP = 3
@@ -44,6 +44,11 @@ def _cmd_run(a: argparse.Namespace) -> int:
     if a.requests is not None and a.requests < 1:
         raise ValueError("--requests must be >= 1")
     prompts = load_prompts(a.prompts)
+    warmup_prompts = load_prompts(a.warmup_prompts) if a.warmup_prompts else None
+    prompt_files = {
+        "prompts": prompt_file_info(a.prompts),
+        "warmup_prompts": prompt_file_info(a.warmup_prompts) if a.warmup_prompts else None,
+    }
     out = a.out or Path(DEFAULT_OUT_ROOT) / a.engine
     info = collect_git_info()  # once, so result files written by earlier levels cannot flip dirty
     failed = False
@@ -56,6 +61,7 @@ def _cmd_run(a: argparse.Namespace) -> int:
                 a.base_url, a.model, prompts, concurrency=c, num_requests=a.requests,
                 max_tokens=a.max_tokens, warmup=a.warmup if i == 0 else 0, engine=a.engine,
                 timeout=a.timeout, api_key=a.api_key, sample_vram=not a.no_vram, git_info=info,
+                warmup_prompts=warmup_prompts, prompt_files=prompt_files,
             )
         )
         write_run(run, out)
@@ -94,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
     r.add_argument("--max-tokens", type=int, default=None)
     r.add_argument("--prompts", type=Path, default=None)
+    r.add_argument("--warmup-prompts", type=Path, default=None, help="JSONL for warm-up/priming only (default: --prompts)")
     r.add_argument("--out", type=Path, default=None)
     r.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     r.add_argument("--api-key", default=None)
