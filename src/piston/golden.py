@@ -20,7 +20,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Write the golden file")
     parser.add_argument("path", nargs="?", type=Path, default=GOLDEN_PATH, help="output file")
     path: Path = parser.parse_args().path
-    runner = Runner(DEFAULT_MODEL)
+    runner = Runner(DEFAULT_MODEL, mode="naive")  # the M2 reference loop
     dtype = str(runner.model.dtype).removeprefix("torch.")
     golden = {"model": DEFAULT_MODEL, "dtype": dtype, "prompts": {}}
     for p in load_prompts(None):

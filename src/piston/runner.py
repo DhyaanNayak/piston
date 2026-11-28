@@ -1,17 +1,22 @@
-"""Model runner: owns the weights and the naive (no KV cache) greedy generation loop."""
+"""Model runner: owns the weights and the generation loops (KV cache, or naive full re-run)."""
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 
+from .sampling import sample
+
 if TYPE_CHECKING:
     from .server import Sequence
 
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REPLACEMENT_CHAR = "�"
+MODES = ("kv", "naive")
 
 
 class IncrementalDetokenizer:
@@ -24,14 +29,16 @@ class IncrementalDetokenizer:
     (The approach vLLM and TGI use; decode cost stays constant per token.)
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase) -> None:
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, lock: threading.Lock) -> None:
         self._tokenizer = tokenizer
+        self._lock = lock  # the Runner's tokenizer lock: HF fast tokenizers raise "Already borrowed" across threads
         self._ids: list[int] = []
         self._prefix_offset = 0
         self._read_offset = 0
 
     def _decode(self, ids: list[int]) -> str:
-        return self._tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        with self._lock:
+            return self._tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
 
     def _delta(self, *, final: bool) -> str:
         prefix_text = self._decode(self._ids[self._prefix_offset : self._read_offset])
@@ -52,14 +59,26 @@ class IncrementalDetokenizer:
 
 
 class Runner:
-    """Loads the model once; `generate` re-runs the whole sequence for every new token (no KV cache), greedy."""
+    """Loads the model once; `generate` produces tokens one at a time.
 
-    def __init__(self, model_id: str = DEFAULT_MODEL, device: str = "cuda", dtype: torch.dtype = torch.float16):
+    mode "kv" (default): one prefill pass over the prompt, then one single-token pass per step that reuses the
+    cached attention keys/values, so per-token cost stops growing with the sequence. mode "naive": re-run the whole
+    sequence for every token (the Milestone 2 reference loop).
+    """
+
+    def __init__(
+        self, model_id: str = DEFAULT_MODEL, device: str = "cuda", dtype: torch.dtype = torch.float16, mode: str = "kv"
+    ):
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+        self.mode = mode
         self.model_id = model_id
         self.device = device
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        self.tokenizer_lock = threading.Lock()  # encode runs on pool threads, decode on the event loop
         self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype).to(device)
         self.model.eval()
+        self.max_context: int = self.model.config.max_position_embeddings
         eos = self.model.generation_config.eos_token_id
         if eos is None:
             eos = self.tokenizer.eos_token_id
@@ -68,28 +87,75 @@ class Runner:
         self.eos_ids: set[int] = set(eos if isinstance(eos, list) else [eos])
 
     def encode(self, messages: list[dict]) -> list[int]:
-        ids = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True)
+        with self.tokenizer_lock:
+            ids = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True)
         return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
 
     def detokenizer(self) -> IncrementalDetokenizer:
-        return IncrementalDetokenizer(self.tokenizer)
+        return IncrementalDetokenizer(self.tokenizer, self.tokenizer_lock)
+
+    def _now(self) -> float:
+        """Wall clock after draining the GPU queue: CUDA launches are asynchronous, so time only means something
+        once the device has caught up."""
+        if self.device.startswith("cuda"):
+            torch.cuda.synchronize()
+        return time.perf_counter()
 
     def generate(self, seq: Sequence) -> Iterator[int]:
-        """Yield greedy token ids, appending each to seq.output_ids.
+        """Yield token ids, appending each to seq.output_ids.
 
         Sets seq.finish_reason: "stop" at any EOS id (not yielded) or "length" after seq.max_tokens. All
-        per-sequence state lives on `seq`, none on the Runner.
+        per-sequence state (cache, RNG, timings) lives on `seq` or in this frame, none on the Runner. Timings:
+        seq.prefill_s covers the first pass plus choosing the first token; each later step is appended to
+        seq.decode_step_s (the whole step: input tensor creation, forward,
+        sampling, and the host read of the token id).
         """
-        ids = torch.tensor([seq.prompt_ids], device=self.device)
-        for _ in range(seq.max_tokens):
+        return self._generate_kv(seq) if self.mode == "kv" else self._generate_naive(seq)
+
+    def _generate_kv(self, seq: Sequence) -> Iterator[int]:
+        gen = seq.sampling.make_generator(self.device)
+        token = -1
+        try:
+            for step in range(seq.max_tokens):
+                t0 = self._now()
+                ids = torch.tensor([seq.prompt_ids if step == 0 else [token]], device=self.device)
+                with torch.inference_mode():
+                    if step == 0:
+                        out = self.model(ids, use_cache=True)  # prefill: the whole prompt, builds the cache
+                        seq.cache = out.past_key_values
+                    else:  # decode: ONLY the newest token; the cache holds everything before it
+                        out = self.model(ids, cache=seq.cache, use_cache=True)
+                    token = sample(out.logits[0, -1], seq.sampling, gen)
+                dt = self._now() - t0
+                if step == 0:
+                    seq.prefill_s = dt
+                else:
+                    seq.decode_step_s.append(dt)
+                if token in self.eos_ids:
+                    seq.finish_reason = "stop"
+                    return
+                seq.output_ids.append(token)
+                yield token
+            seq.finish_reason = "length"
+        finally:
+            seq.cache = None  # free the KV memory when the sequence ends, is cancelled, or fails
+
+    def _generate_naive(self, seq: Sequence) -> Iterator[int]:
+        gen = seq.sampling.make_generator(self.device)
+        for step in range(seq.max_tokens):
+            t0 = self._now()
+            ids = torch.tensor([seq.prompt_ids + seq.output_ids], device=self.device)
             with torch.inference_mode():
                 logits = self.model(ids).logits  # full sequence, every step
-            next_id = logits[0, -1].argmax()
-            token = int(next_id.item())
+                token = sample(logits[0, -1], seq.sampling, gen)
+            dt = self._now() - t0
+            if step == 0:
+                seq.prefill_s = dt
+            else:
+                seq.decode_step_s.append(dt)
             if token in self.eos_ids:
                 seq.finish_reason = "stop"
                 return
-            ids = torch.cat([ids, next_id.view(1, 1)], dim=1)
             seq.output_ids.append(token)
             yield token
         seq.finish_reason = "length"

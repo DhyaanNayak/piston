@@ -14,14 +14,16 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from typing import Protocol
 
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from .sampling import SEED_LIMIT, TEMPERATURE_MAX, TOP_P_MAX, SamplingParams
 
 DEFAULT_MAX_TOKENS = 256
 DISCONNECT_POLL_SECONDS = 0.25
@@ -44,13 +46,18 @@ class Sequence:
 
     prompt_ids: list[int]
     max_tokens: int
+    sampling: SamplingParams = field(default_factory=SamplingParams)
     output_ids: list[int] = field(default_factory=list)
     finish_reason: str | None = None
     cancelled: threading.Event = field(default_factory=threading.Event)
+    cache: object | None = None  # the KV cache while generating (set and cleared by the runner)
+    prefill_s: float | None = None  # first pass over the prompt, incl. choosing the first token
+    decode_step_s: list[float] = field(default_factory=list)  # one entry per later token
 
 
 class EngineRunner(Protocol):
     model_id: str
+    max_context: int
 
     def encode(self, messages: list[dict]) -> list[int]: ...
     def generate(self, seq: Sequence) -> Iterator[int]: ...
@@ -62,24 +69,27 @@ class StreamOptions(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    """Accepted body. temperature and top_p are accepted for client compatibility but ignored: M2 is greedy."""
+    """Accepted body. temperature 0 (or unset) is greedy; top_p and seed apply when sampling."""
 
     model: str | None = None
     messages: list[dict]
     stream: bool = False
-    max_tokens: int = DEFAULT_MAX_TOKENS
-    temperature: float | None = None
-    top_p: float | None = None
+    max_tokens: int = Field(DEFAULT_MAX_TOKENS, ge=1)
+    temperature: float | None = Field(None, ge=0, le=TEMPERATURE_MAX)
+    top_p: float | None = Field(None, gt=0, le=TOP_P_MAX)
+    seed: int | None = Field(default=None, ge=0, lt=SEED_LIMIT)
     stream_options: StreamOptions | None = None
 
 
 @dataclass
 class Job:
-    messages: list[dict]
+    prompt_ids: list[int]
     max_tokens: int
     loop: asyncio.AbstractEventLoop
-    # items: ("start", prompt_len) | ("token", id) | ("done", finish_reason) | ("error", exception)
+    # items: ("start", prompt_len) | ("token", id) | ("timing", (prefill_s, decode_step_s)) | ("done", finish_reason)
+    #        | ("error", exception)
     out: asyncio.Queue
+    sampling: SamplingParams = field(default_factory=SamplingParams)
     cancelled: threading.Event = field(default_factory=threading.Event)
 
 
@@ -92,12 +102,21 @@ def _post(job: Job, event: tuple[str, object]) -> None:
 
 
 def _run_one(runner: EngineRunner, job: Job) -> None:
-    seq = Sequence(runner.encode(job.messages), job.max_tokens, cancelled=job.cancelled)  # chat template off the loop
+    seq = Sequence(job.prompt_ids, job.max_tokens, job.sampling, cancelled=job.cancelled)
     _post(job, ("start", len(seq.prompt_ids)))
-    for token in runner.generate(seq):
-        if job.cancelled.is_set():
-            return
-        _post(job, ("token", token))
+    with closing(runner.generate(seq)) as tokens:  # closing: a cancelled sequence frees its cache at once
+        for token in tokens:
+            if job.cancelled.is_set():
+                return
+            _post(job, ("token", token))
+    if seq.prefill_s is not None:
+        mean_step = sum(seq.decode_step_s) / len(seq.decode_step_s) if seq.decode_step_s else None
+        logger.info(
+            "request done: prompt_tokens=%d completion_tokens=%d prefill_ms=%.2f decode_step_ms_mean=%s",
+            len(seq.prompt_ids), len(seq.output_ids), seq.prefill_s * 1e3,
+            "n/a" if mean_step is None else f"{mean_step * 1e3:.2f}",
+        )
+        _post(job, ("timing", (seq.prefill_s, mean_step)))
     if not job.cancelled.is_set():
         _post(job, ("done", seq.finish_reason))
 
@@ -172,15 +191,36 @@ def create_app(runner: EngineRunner) -> FastAPI:
 
     @app.post("/v1/chat/completions")
     async def chat(req: ChatRequest, request: Request):
-        """Greedy decoding only: temperature and top_p are accepted and ignored."""
-        job = Job(req.messages, req.max_tokens, asyncio.get_running_loop(), asyncio.Queue())
+        """Greedy unless temperature > 0; then temperature/top_p/seed drive sampling (see piston.sampling)."""
+        try:
+            prompt_ids = await asyncio.to_thread(runner.encode, req.messages)  # chat template off the loop
+        except Exception as e:  # malformed messages / template errors are the client's fault
+            logger.warning("encode failed: %s", e)
+            body = {"error": {"message": f"invalid messages: {e}", "type": "invalid_request_error"}}
+            return JSONResponse(body, status_code=400)
+        if len(prompt_ids) + req.max_tokens > runner.max_context:
+            msg = (
+                f"prompt ({len(prompt_ids)} tokens) + max_tokens ({req.max_tokens}) exceeds the model's "
+                f"context length of {runner.max_context}"
+            )
+            body = {"error": {"message": msg, "type": "invalid_request_error", "code": "context_length_exceeded"}}
+            return JSONResponse(body, status_code=400)
+        sampling = SamplingParams(req.temperature, req.top_p, req.seed)
+        job = Job(prompt_ids, req.max_tokens, asyncio.get_running_loop(), asyncio.Queue(), sampling)
         detok = runner.detokenizer()
         rid, created, model = f"chatcmpl-{uuid.uuid4().hex}", int(time.time()), req.model or runner.model_id
         counts = {"prompt_tokens": 0, "completion_tokens": 0}
+        timing: dict[str, float] = {}  # piston extras; dyno ignores unknown usage fields
 
         def usage() -> dict:
             p, n = counts["prompt_tokens"], counts["completion_tokens"]
-            return {"prompt_tokens": p, "completion_tokens": n, "total_tokens": p + n}
+            return {"prompt_tokens": p, "completion_tokens": n, "total_tokens": p + n, **timing}
+
+        def record_timing(value: tuple[float, float | None]) -> None:
+            prefill_s, mean_step_s = value
+            timing["piston_prefill_ms"] = prefill_s * 1e3
+            if mean_step_s is not None:
+                timing["piston_decode_ms_mean"] = mean_step_s * 1e3
 
         if not req.stream:
             parts: list[str] = []
@@ -192,6 +232,8 @@ def create_app(runner: EngineRunner) -> FastAPI:
                     elif kind == "token":
                         counts["completion_tokens"] += 1
                         parts.append(detok.feed(value))
+                    elif kind == "timing":
+                        record_timing(value)
                     else:
                         finish = value
             except Exception as e:
@@ -227,6 +269,8 @@ def create_app(runner: EngineRunner) -> FastAPI:
                         text = detok.feed(value)
                         if text:  # held-back partial characters produce no chunk
                             yield _chunk(rid, created, model, [{"index": 0, "delta": {"content": text}, "finish_reason": None}])
+                    elif kind == "timing":
+                        record_timing(value)
                     else:
                         finish = value
             except Exception as e:  # headers are already sent: report in-band, then end the stream cleanly
@@ -248,14 +292,15 @@ def create_app(runner: EngineRunner) -> FastAPI:
 
 
 def main() -> None:
-    from .runner import DEFAULT_MODEL, Runner
+    from .runner import DEFAULT_MODEL, MODES, Runner
 
-    parser = argparse.ArgumentParser(prog="piston", description="Naive greedy OpenAI-compatible server")
+    parser = argparse.ArgumentParser(prog="piston", description="OpenAI-compatible streaming server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--mode", choices=MODES, default="kv", help="kv: KV-cache decoding; naive: re-run the full sequence")
     args = parser.parse_args()
-    uvicorn.run(create_app(Runner(args.model)), host=args.host, port=args.port)
+    uvicorn.run(create_app(Runner(args.model, mode=args.mode)), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

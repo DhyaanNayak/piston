@@ -9,6 +9,8 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
+import torch  # noqa: E402
+from piston.sampling import sample  # noqa: E402
 from piston.server import Job, Sequence, _post, _worker, create_app  # noqa: E402
 
 
@@ -22,8 +24,13 @@ class FakeDetok:
 
 class FakeRunner:
     model_id = "fake"
+    max_context = 5000
 
-    def __init__(self, n_tokens: int = 3, finish: str = "stop", fail_at: int | None = None, slow: float = 0.0):
+    def __init__(
+        self, n_tokens: int = 3, finish: str = "stop", fail_at: int | None = None, slow: float = 0.0, timed: bool = False
+    ):
+        self.timed = timed  # fill in seq timings like the real runner
+        self.last_seq = None
         self.n_tokens = n_tokens
         self._finish = finish
         self.fail_at = fail_at  # raise before yielding this token index
@@ -32,8 +39,12 @@ class FakeRunner:
         self.started = threading.Event()
         self.finished = threading.Event()
         self.yielded = 0
+        self.closed = threading.Event()  # set when the consumer close()s the generator before it finished
+        self.encode_error: Exception | None = None
 
     def encode(self, messages):
+        if self.encode_error is not None:
+            raise self.encode_error
         return [1, 2, 3, 4]
 
     def detokenizer(self):
@@ -42,17 +53,40 @@ class FakeRunner:
     def generate(self, seq):
         self.thread_names.append(threading.current_thread().name)
         self.started.set()
+        self.last_seq = seq
         try:
+            if self.timed:
+                seq.prefill_s = 0.5
+                seq.decode_step_s = [0.01, 0.03]
             for i in range(min(self.n_tokens, seq.max_tokens)):
                 if i == self.fail_at:
                     raise RuntimeError("boom")
                 if self.slow:
                     time.sleep(self.slow)
                 self.yielded += 1
+                seq.output_ids.append(10 + i)
                 yield 10 + i
             seq.finish_reason = self._finish
+        except GeneratorExit:  # only raised by close(): the server abandoning a sequence mid-stream
+            self.closed.set()
+            raise
         finally:
             self.finished.set()
+
+
+class SamplingFakeRunner(FakeRunner):
+    """Draws tokens with the real sampler from fixed logits, so seeded requests are checkable end to end."""
+
+    LOGITS = torch.linspace(0, 3, 50)
+
+    def generate(self, seq):
+        self.started.set()
+        gen = seq.sampling.make_generator("cpu")
+        for _ in range(seq.max_tokens):
+            token = sample(self.LOGITS, seq.sampling, gen)
+            seq.output_ids.append(token)
+            yield token
+        seq.finish_reason = "length"
 
 
 BODY = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
@@ -241,3 +275,116 @@ async def _make_job() -> Job:
 def test_sequence_defaults():
     seq = Sequence([1, 2], 5)
     assert seq.output_ids == [] and seq.finish_reason is None and not seq.cancelled.is_set()
+
+
+def _text(client, **extra):
+    r = client.post("/v1/chat/completions", json={**BODY, "max_tokens": 12, **extra})
+    assert r.status_code == 200
+    return r.json()["choices"][0]["message"]["content"]
+
+
+def test_seeded_sampling_is_repeatable_through_server():
+    with TestClient(create_app(SamplingFakeRunner())) as client:
+        sampled = {"temperature": 1.5, "top_p": 0.95}
+        a, b = _text(client, seed=42, **sampled), _text(client, seed=42, **sampled)
+        assert a == b
+        assert _text(client, seed=43, **sampled) != a
+        greedy = _text(client)  # no temperature: argmax, token 49 every time
+        assert greedy == "t49 " * 12
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"temperature": 2.5}, {"temperature": -1}, {"top_p": 0}, {"top_p": 1.1}, {"max_tokens": 0}, {"max_tokens": -3}, {"seed": -1}, {"seed": 2**63}],
+)
+def test_invalid_sampling_fields_are_422(extra):
+    runner = FakeRunner()
+    with TestClient(create_app(runner)) as client:
+        assert client.post("/v1/chat/completions", json={**BODY, **extra}).status_code == 422
+        assert runner.thread_names == []  # never queued
+        assert client.post("/v1/chat/completions", json={**BODY, "temperature": 2, "top_p": 1}).status_code == 200
+
+
+def test_over_context_is_400_before_queueing():
+    runner = FakeRunner()
+    runner.max_context = 1000
+    with TestClient(create_app(runner)) as client:
+        for stream in (False, True):
+            r = client.post("/v1/chat/completions", json={**BODY, "max_tokens": 997, "stream": stream})  # 4 + 997 > 1000
+            assert r.status_code == 400
+            err = r.json()["error"]
+            assert err["type"] == "invalid_request_error" and err["code"] == "context_length_exceeded"
+        assert runner.thread_names == []
+        assert client.post("/v1/chat/completions", json={**BODY, "max_tokens": 996}).status_code == 200  # exactly fits
+
+
+def test_encode_error_is_400_invalid_request():
+    runner = FakeRunner()
+    runner.encode_error = ValueError("bad template")
+    with TestClient(create_app(runner)) as client:
+        for stream in (False, True):
+            r = client.post("/v1/chat/completions", json={**BODY, "stream": stream})
+            assert r.status_code == 400
+            assert r.json()["error"]["type"] == "invalid_request_error" and "bad template" in r.json()["error"]["message"]
+        assert runner.thread_names == []
+        runner.encode_error = None
+        assert client.post("/v1/chat/completions", json={**BODY, "seed": 2**63 - 1}).status_code == 200
+
+
+def test_usage_carries_timings_and_logs(caplog):
+    caplog.set_level("INFO", logger="piston.server")
+    with TestClient(create_app(FakeRunner(timed=True))) as client:
+        usage = client.post("/v1/chat/completions", json=BODY).json()["usage"]
+        assert usage["piston_prefill_ms"] == pytest.approx(500)
+        assert usage["piston_decode_ms_mean"] == pytest.approx(20)
+        r = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+        last = json.loads(sse_events(r.text)[-2])
+        assert last["usage"]["piston_prefill_ms"] == pytest.approx(500)
+        assert last["usage"]["total_tokens"] == 7
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("request done"))
+    assert "prompt_tokens=4" in line and "completion_tokens=3" in line
+    assert "prefill_ms=500.00" in line and "decode_step_ms_mean=20.00" in line
+
+
+def test_stream_error_then_next_request_works():
+    runner = FakeRunner(fail_at=1)
+    with TestClient(create_app(runner)) as client:
+        r = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+        assert "boom" in sse_events(r.text)[-2]
+        runner.fail_at = None
+        r = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+        assert sse_events(r.text)[-1] == "[DONE]" and '"finish_reason": "stop"' in r.text
+
+
+def test_disconnect_closes_generator():
+    runner = FakeRunner(n_tokens=1000, slow=0.01)
+    with TestClient(create_app(runner)) as client:
+        with client.stream("POST", "/v1/chat/completions", json={**BODY, "stream": True, "max_tokens": 900}) as r:
+            next(r.iter_lines())
+        assert runner.finished.wait(10)
+        assert runner.closed.wait(10)  # _run_one closed the generator (real cache release: test_piston_runner)
+        assert runner.last_seq.finish_reason is None  # cancelled, never finished
+        runner.n_tokens = 3
+        assert client.post("/v1/chat/completions", json=BODY).status_code == 200
+
+
+def test_shutdown_lets_in_flight_job_finish_then_stops_worker():
+    import queue
+
+    runner = FakeRunner(n_tokens=5, slow=0.01)
+
+    async def run() -> list[str]:
+        job = await _make_job()
+        jobs: queue.Queue = queue.Queue()
+        jobs.put(job)
+        jobs.put(None)  # shutdown arrives while the job is queued/in flight
+        await asyncio.to_thread(_worker, runner, jobs)  # returns only because the sentinel was honoured
+        await asyncio.sleep(0)  # let call_soon_threadsafe callbacks run
+        kinds = []
+        while not job.out.empty():
+            kinds.append(job.out.get_nowait()[0])
+        return kinds
+
+    kinds = asyncio.run(run())
+    assert kinds == ["start", "token", "token", "token", "token", "token", "done"]
+    assert not runner.closed.is_set()  # ran to completion, not abandoned

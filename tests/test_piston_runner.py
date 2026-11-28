@@ -1,4 +1,5 @@
 """Runner tests: need torch, CUDA, transformers and the cached model; skipped otherwise."""
+import asyncio
 import json
 from pathlib import Path
 
@@ -24,11 +25,20 @@ def runner():
     return Runner()
 
 
-def run_naive(runner, p):
-    seq = Sequence(runner.encode(p["messages"]), p["max_tokens"])
-    ids = list(runner.generate(seq))
+def run_mode(runner, p, mode):
+    """Run one dyno prompt greedily with the runner in `mode` ("naive" or "kv"); returns (Sequence, ids)."""
+    old, runner.mode = runner.mode, mode
+    try:
+        seq = Sequence(runner.encode(p["messages"]), p["max_tokens"])
+        ids = list(runner.generate(seq))
+    finally:
+        runner.mode = old
     assert ids == seq.output_ids
     return seq, ids
+
+
+def run_naive(runner, p):
+    return run_mode(runner, p, "naive")
 
 
 def test_golden_greedy_ids(runner):
@@ -131,3 +141,143 @@ def test_detokenizer_holds_back_partial_character(runner):
     detok = runner.detokenizer()
     assert all(detok.feed(i) == "" for i in ids[:-1])
     assert detok.feed(ids[-1]) == "𒀀"  # completes on the later token
+
+
+@pytest.fixture(scope="module")
+def kv_outputs(runner):
+    return {p["id"]: run_mode(runner, p, "kv") for p in load_prompts(None)}
+
+
+def test_default_mode_is_kv(runner):
+    assert runner.mode == "kv"
+
+
+def test_kv_loop_matches_transformers_generate_with_cache(runner, kv_outputs):
+    """Strict gate: HF greedy generate with use_cache=True does the same maths as our cached loop."""
+    failures = compare_with_generate(runner, kv_outputs, use_cache=True)
+    assert not failures, failures
+
+
+def test_kv_loop_vs_golden_differs_only_at_near_ties(runner, kv_outputs):
+    """Cached vs uncached matmul shapes round differently in fp16, so a flip is allowed only at a near tie."""
+    golden = json.loads(GOLDEN.read_text())["prompts"]
+    diverged = []
+    for p in load_prompts(None):
+        seq, ours = kv_outputs[p["id"]]
+        ref = golden[p["id"]]["ids"]
+        first = next((i for i, (a, b) in enumerate(zip(ours, ref)) if a != b), None)
+        if first is None and len(ours) != len(ref):
+            first = min(len(ours), len(ref))
+        if first is not None:
+            ids = torch.tensor([seq.prompt_ids + ours[:first]], device=runner.device)
+            with torch.inference_mode():
+                top2 = runner.model(ids).logits[0, -1].float().topk(2).values.tolist()
+            diverged.append((p["id"], first, top2[0] - top2[1]))
+    print(f"\nkv vs golden: {len(diverged)} of {len(golden)} prompts diverge (id, first position, top-2 margin):")
+    for d in diverged:
+        print(f"  {d[0]} pos {d[1]} margin {d[2]:.4f}")
+    real = [d for d in diverged if d[2] > NEAR_TIE]
+    assert not real, real
+
+
+def test_kv_cache_grows_one_token_per_step(runner):
+    seq = Sequence(runner.encode([{"role": "user", "content": "Count to twenty."}]), 8)
+    gen = runner.generate(seq)
+    next(gen)  # prefill done, first token chosen
+    prompt_len = len(seq.prompt_ids)
+    assert seq.cache.get_seq_length() == prompt_len
+    layer0 = seq.cache.layers[0]
+    assert layer0.keys.shape[-2] == layer0.values.shape[-2] == prompt_len
+    for k in range(1, 6):
+        next(gen)
+        assert seq.cache.get_seq_length() == prompt_len + k
+    gen.close()
+    assert seq.cache is None  # freed on close
+    assert seq.prefill_s is not None and len(seq.decode_step_s) == 5
+
+
+def test_sampling_through_runner_is_seeded(runner):
+    from piston.sampling import SamplingParams
+
+    def run(seed):
+        seq = Sequence(runner.encode([{"role": "user", "content": "Write a long story about a dragon."}]), 24, SamplingParams(1.0, 0.9, seed))
+        return list(runner.generate(seq))
+
+    a = run(5)
+    assert len(a) >= 20  # long enough that two different seeds colliding is negligible
+    assert a == run(5)
+    assert a != run(6)
+
+
+class _Boom(RuntimeError):
+    pass
+
+
+def _fail_on_forward_call(runner, n):
+    """Make the model's n-th forward call (0 = prefill) raise; returns a restore function."""
+    model = runner.model
+    calls = {"n": 0}
+    real = type(model).__call__
+
+    def patched(self, *a, **kw):
+        if calls["n"] == n:
+            raise _Boom("forward failed")
+        calls["n"] += 1
+        return real(self, *a, **kw)
+
+    type(model).__call__ = patched
+    return lambda: setattr(type(model), "__call__", real)
+
+
+def _drive(runner, seen, max_tokens=40, cancel_after=None):
+    """Run one request through the server's worker path (_run_one) on this thread; the Sequence it makes is
+    appended to `seen` (so it is reachable even when the request raises). With cancel_after, the client
+    "disconnects" (job.cancelled set) once that many tokens were produced."""
+    from piston.server import Job, _run_one
+
+    real_generate = runner.generate
+
+    def spying(seq):
+        seen.append(seq)
+        for token in real_generate(seq):
+            if cancel_after is not None and len(seq.output_ids) == cancel_after:
+                seq.cancelled.set()
+            yield token
+
+    prompt = runner.encode([{"role": "user", "content": "Count to fifty."}])
+    loop = asyncio.new_event_loop()
+    runner.generate = spying  # instance attribute shadows the method; removed in finally
+    try:
+        _run_one(runner, Job(prompt, max_tokens, loop, asyncio.Queue()))
+    finally:
+        del runner.generate
+        loop.close()
+
+
+def _allocated(runner):
+    torch.cuda.synchronize()
+    return torch.cuda.memory_allocated()
+
+
+def test_cache_freed_when_forward_fails_mid_decode(runner):
+    before = _allocated(runner)
+    seen = []
+    restore = _fail_on_forward_call(runner, 3)  # prefill + 2 decode steps succeed, the 4th pass raises
+    try:
+        with pytest.raises(_Boom):
+            _drive(runner, seen)
+    finally:
+        restore()
+    assert len(seen[0].output_ids) == 3
+    assert seen[0].cache is None
+    assert _allocated(runner) - before < 1 << 20
+
+
+def test_cache_freed_when_sequence_cancelled_mid_stream(runner):
+    before = _allocated(runner)
+    seen = []
+    _drive(runner, seen, cancel_after=4)
+    seq = seen[0]
+    assert seq.finish_reason is None and 4 <= len(seq.output_ids) < 40  # stopped early, never finished
+    assert seq.cache is None
+    assert _allocated(runner) - before < 1 << 20
