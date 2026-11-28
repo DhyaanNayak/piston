@@ -1,6 +1,7 @@
 # Milestone 5 findings: prefix caching, and piston against llama.cpp and vLLM
 
-Date: 2026-11-28 (one session, 11:13 to 14:02). Model: `Qwen/Qwen2.5-0.5B-Instruct`, float16 in every engine. RTX 5060
+Date: 2026-11-28 (one session, 11:13 to 14:02; baseline rerun and audit corrections 15:42 to 16:14, see
+"Addendum"). Model: `Qwen/Qwen2.5-0.5B-Instruct`, float16 in every engine. RTX 5060
 Laptop (8 GB), WSL2. Engine code: commit f55bd1c. Numbers: `docs/measurements.md`; raw JSON in `results/m5/<stage>/`
 and `results/m5/profile_decode_step.json`; charts from `scripts/plot_m5.py` in `results/plots/m5/`, plus dyno's own
 plots in `results/plots/m5/{standard,shared_prefix}/`.
@@ -56,8 +57,11 @@ Shared-prefix workload, tok/s, with TTFT p50 / p90 in ms:
 - Prefix cache: +24% tok/s at c16 and +30% at c32, no change at c1/c4. Median TTFT gets *worse* (145 vs 130 ms at
   c16, 205 vs 134 at c32), the tail gets far better (p90 155 vs 766, 257 vs 1535).
 - On the standard workload M5 equals M4 within noise (diffs -4.8% to +1.0%, spread up to 14.4%); the cache never hits.
-- vLLM is 6.5x / 7.6x / 7.1x / 7.0x piston M5 at c1/4/16/32. llama.cpp is 3.6x piston at c1 but 0.57x at c32.
-- The gap is launch-bound decode: 4045 aten ops per step at 5.8 us of CPU each is the whole 24 ms step.
+- vLLM is 6.5x / 7.6x / 7.1x / 7.0x piston M5 at c1/4/16/32. llama.cpp is 3.6x piston at c1 but 0.57x at c32
+  (confirmed by a same-session rerun with Ollama alongside, see Addendum).
+- The gap is mostly launch-bound decode: the CPU needs 24 ms to issue the step's about 4045 aten ops, the GPU
+  finishes as soon as issuing stops, and the time does not change with batch size. In the live server the c32 step
+  is 32 to 33 ms, so about 9 ms there has another cause (finding F).
 
 Per-level tables with all runs: `docs/measurements.md` and `results/m5/`.
 
@@ -148,8 +152,9 @@ like the first burst. An open-loop generator (fixed arrival rate) would not desy
 at c4, then falls behind: 0.89x at c16, 0.57x at c32.
 - llama.cpp scaling is almost linear in slots: per-slot ms/token median 7.2 (c1), 11.8 to 14.3 (c4), 35.1 to 35.9
   (c16), 63.1 to 64.1 (c32). c x 1000 / ms predicts 138, 446 to 455, 499 to 507 tok/s at c1/c16/c32, equal to
-  measured. About 1.8 ms marginal per extra slot: batching amortises little. *Hypothesis, unproven:* f16 small-batch
-  matmul or per-sequence attention with `kv_unified=false` does not amortise. Check with `llama-bench` or `-kvu`.
+  measured. About 1.8 ms marginal per extra slot: batching amortises little. The first hypothesis, per-sequence
+  attention with `kv_unified=false`, was **tested and is wrong**: `-kvu` gave 491.6 tok/s at c32 against 477.8 for a
+  control run minutes earlier (Addendum). Cause still unknown; f16 small-batch matmul is an untested guess.
 - llama.cpp c4 spread 19.3% (269.2 / 326.0 / 287.2) while c1/c16/c32 spread 1 to 2%. Logs: run 1 was a cold start (38-token
   prompts prefilled in about 1255 ms, early slots 26 ms/token vs about 10, total prefill 5959 ms vs about 1600 in runs
   2 and 3). Per-token medians 14.3 / 11.8 / 13.8 ms predict 279 / 340 / 290, measured 269 / 326 / 287. This is not an
@@ -176,9 +181,19 @@ Measured with `scripts/profile_decode_step.py --steps 30` (text `~/bench-logs/m5
 | 32 | 23.41 | 24.17 | 24.11 | 0.40 | 25.95 | 4045 | 5.8 us |
 
 The step costs the same at B=1, 16 and 32. **Launch-bound** means the GPU finishes each small kernel faster than the
-CPU (Python plus PyTorch dispatch) can issue the next one, so the GPU waits and the step time is the CPU issue time:
-4045 ops x 5.8 us = 23.5 ms, which is the step. That is why batching is nearly free (M4) and why a bigger batch buys
-throughput.
+CPU (Python plus PyTorch dispatch) can issue the next one, so the GPU waits and the step time is the CPU issue time.
+The evidence is two measurements: issue time is almost all of the synchronised wall time (23.41 of 24.17 ms at
+B=32), and neither changes with batch size. The "5.8 us per op" column is the issue time divided by the op count
+(about 4045), so it describes the step and is not separate evidence. That is why batching is nearly free (M4) and why
+a bigger batch buys throughput.
+
+**The live server is slower than this profile at high concurrency** (audit correction). The profile runs the
+scheduler without the HTTP server and shows 24 to 26 ms at every batch size. In the benchmark runs the server's own
+`decode_step_ms_mean` is 24.9 ms at c1 but 33.0 ms at c32, and throughput implies about 36.8 ms per step at c32
+(32 rows / 870.4 tok/s) once prefills and bookkeeping are included. So about 9 ms of the c32 step, roughly a quarter,
+is not in the profile. *Hypothesis, untested:* the event-loop thread that encodes and writes 32 streams holds the GIL
+(Python's one-thread-at-a-time interpreter lock) while the GPU thread is trying to issue launches (M4 finding H made
+the same guess at c1).
 
 Breakdown at B=32 (the profiled step takes 62.23 ms because the profiler itself slows issue; use the shares, not the
 milliseconds): decoder layers 91.6% (inside: attention 49.8% = q/k/v/o projections 20.3% + rotary/cache cat/sdpa
@@ -236,13 +251,23 @@ inflation. Strength: consistent with these numbers, not re-run with the old scri
 
 ## Still unexplained
 
-- **Why llama.cpp batches so poorly** (1.8 ms per extra slot): hypothesis only (finding E).
+- **Why llama.cpp batches so poorly** (1.8 ms per extra slot): `kv_unified` ruled out (Addendum); no cause known.
+- **About 9 ms of piston's live c32 decode step** that the offline profile does not show (finding F).
+- **Why Ollama on 27 Nov was 37 to 43% faster at c16/c32 than Ollama today**, and why Ollama and its own bundled
+  `llama-server` differ from plain `llama-server` (Addendum).
+- **Piston's spread is structured, not random.** At c16 and c32, run 2 of 3 was the slowest in 7 of 8 piston sets of
+  the main session and again at c16 in the rerun; llama.cpp and vLLM in the same session spread under 4% at every
+  level except llama.cpp c4 (19.3% standard, 6.0% shared-prefix). Piston is the only CPU-bound engine, so the cause is probably on the CPU side. Not tested.
 - **vLLM's 19 to 22% drop with shared prefix at c16/c32**: KV-read hypothesis, interleaved prefill not excluded.
 - **llama.cpp c4 run 1 slowness**: cold start in the logs; whether more warm-up removes it is untested.
 - **Where cat calls come from** (finding F, candidate 3).
 - **Machine slow/fast phases** (M3 finding I, M4 finding I): not measured this session, cause still unknown.
 
 ## Implications and what to build next
+
+**Next step (decided 2026-11-28): make piston faster at every concurrency level**, not only where batching hides the
+per-step cost. Per stream piston is 3.5x behind llama.cpp at c1 and about 7x behind vLLM everywhere; the levers are
+below, CUDA graphs or `torch.compile` first.
 
 - **CUDA graphs or `torch.compile` for the decode step.** The single biggest lever: 4045 launches per step is the
   whole step. Needs a static-shape cache (fixed batch slots) because graphs need fixed shapes; that pairs with a
@@ -254,6 +279,47 @@ inflation. Strength: consistent with these numbers, not re-run with the old scri
   (key on token prefixes, not only the rendered system turn).
 - **Open-loop load generator** in dyno (fixed arrival rate), so the median does not hide the start burst and TTFT
   under load is measured as a real service would see it.
+
+## Addendum: baseline rerun and audit (2026-11-28, 15:42 to 16:14)
+
+An audit of all five milestones recomputed every number above from the raw JSON (all matched) and found one
+conflict: the M1 Ollama baseline of 27 Nov (684 / 912 tok/s at c16 / c32) was far above this doc's `llama-server`
+numbers (439 / 495), although Ollama runs llama.cpp underneath. That put "piston beats llama.cpp at c32" in doubt.
+
+**Rerun.** llama.cpp, Ollama 0.40.18 and piston M5, standard workload, interleaved per round (round = all four
+levels of each engine in turn), 3 rounds, every engine fully restarted before every run, commit 3399b55 (engine code
+as f55bd1c), `git_dirty` false, 0 errors, 128 tokens per request. Ollama was started as
+`OLLAMA_NUM_PARALLEL=32 ollama serve` and killed after each run (stricter than M1's `ollama stop` per level). Raw
+JSON: `results/m5-baseline-rerun/`. tok/s, mean of 3 (spread), TTFT p50 / p90 in ms:
+
+| Engine | c1 | c4 | c16 | c32 |
+|---|---|---|---|---|
+| llama.cpp b12823 | 137.6 (1.3%), 20 / 24 | 295.5 (3.4%), 47 / 57 | 438.7 (0.7%), 108 / 240 | 489.4 (1.6%), 145 / 394 |
+| Ollama 0.40.18 | 126.6 (2.8%), 53 / 67 | 301.0 (1.0%), 113 / 152 | 498.9 (2.3%), 177 / 269 | 637.8 (3.4%), 274 / 481 |
+| piston M5 | 39.4 (5.1%), 30 / 34 | 130.0 (13.4%), 80 / 88 | 488.2 (15.3%), 117 / 124 | 917.6 (5.2%), 162 / 189 |
+
+- **The llama.cpp baseline stands**: within 1.1% of the main session at every level.
+- **piston against the two llama.cpp servers**: 3.5x and 3.2x slower at c1, 2.3x slower at c4, level at c16 (1.11x
+  and 0.98x, inside piston's 15.3% spread), 1.9x and 1.4x faster at c32. This is total throughput; per stream piston
+  is still about 28 tok/s at c32.
+- **The 27 Nov Ollama numbers do not reproduce**: 126.6 against 140.0 at c1, 498.9 against 684.3 at c16, 637.8
+  against 912.0 at c32. No server logs from 27 Nov exist, so the settings cannot be compared. A single run with the
+  M1 protocol (`ollama stop` on a long-lived server) gave 257.2 at c16 and 504.9 at c32 with TTFT p50 above 1 s, so
+  the protocol does not explain it either (`results/m5-baseline-rerun/diag-ollama-old-protocol/`, one run each, not
+  a recorded number). Use this table, not the M1 baseline, when comparing engines.
+- **Ollama differs from plain `llama-server`** (8% slower at c1, 30% faster at c32). It starts its bundled
+  `llama-server` with `-c 131072 -np 32 -b 2048 -ub 2048 --flash-attn auto`; which flag or build difference matters
+  was not tested.
+- **`kv_unified` is not why llama.cpp batches poorly.** One run each, `-kvu` against a control minutes earlier:
+  c32 491.6 against 477.8 tok/s (c4 308.6, c16 462.4 with `-kvu`). `results/m5-baseline-rerun/diag-llamacpp-kvu/`.
+
+**Concept.** A baseline from another day is a different experiment (M3 finding I said this about commits; it holds
+for reference engines too). Interleaving the engines per round puts any machine drift into every engine's numbers
+equally.
+
+**Definition-of-done gaps found by the audit** (build plan checklist): no version tag per milestone, no README with
+one command per engine, and the write-up itself. Everything else on the checklist is done and tested (179 tests
+pass).
 
 ## Appendix: reproduce
 
