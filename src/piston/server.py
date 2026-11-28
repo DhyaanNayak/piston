@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .sampling import SEED_LIMIT, TEMPERATURE_MAX, TOP_P_MAX, SamplingParams
+from .sequence import Sequence
 
 DEFAULT_MAX_TOKENS = 256
 DISCONNECT_POLL_SECONDS = 0.25
@@ -33,26 +34,6 @@ logger = logging.getLogger(__name__)
 class Detokenizer(Protocol):
     def feed(self, token_id: int) -> str: ...
     def flush(self) -> str: ...
-
-
-@dataclass
-class Sequence:
-    """One generation's state, owned by whoever drives the runner (the worker thread), not by the Runner.
-
-    Keeping per-sequence state here, not on the Runner, is what lets a batching scheduler hold many at once.
-    `finish_reason` stays None until the runner sets "stop" (EOS) or "length" (max_tokens); a cancelled
-    sequence never gets one.
-    """
-
-    prompt_ids: list[int]
-    max_tokens: int
-    sampling: SamplingParams = field(default_factory=SamplingParams)
-    output_ids: list[int] = field(default_factory=list)
-    finish_reason: str | None = None
-    cancelled: threading.Event = field(default_factory=threading.Event)
-    cache: object | None = None  # the KV cache while generating (set and cleared by the runner)
-    prefill_s: float | None = None  # first pass over the prompt, incl. choosing the first token
-    decode_step_s: list[float] = field(default_factory=list)  # one entry per later token
 
 
 class EngineRunner(Protocol):

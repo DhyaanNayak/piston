@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Benchmark piston: 3 runs x concurrency 1/4/16, server restarted before every run (CLAUDE.md protocol).
-# Usage: scripts/bench_piston.sh <log_dir> <results_dir>   e.g. scripts/bench_piston.sh /tmp/logs results/piston-m3
+# Usage: [LEVELS="1 4 16"] scripts/bench_piston.sh <log_dir> <results_dir>   e.g. LEVELS=1 scripts/bench_piston.sh /tmp/logs results/piston-m3
 # One loop at a time (flock); aborts if port 8000 is busy before a level or the server dies during startup.
 # Processes are tracked by the PID we started and by the port, never by matching command text (M1 finding 11, M3 finding F).
 set -u
@@ -9,7 +9,7 @@ mkdir -p "$1"
 exec 9>"$1/bench.lock"; flock -n 9 || { echo "another bench.sh holds the lock"; exit 1; }
 cd /home/user/code/piston
 up() { curl -s -o /dev/null http://127.0.0.1:8000/v1/models; }
-for run in 1 2 3; do for c in 1 4 16; do
+for run in 1 2 3; do for c in ${LEVELS:-1 4 16}; do
   if up; then echo "ABORT: port 8000 busy before c$c r$run"; exit 1; fi
   .venv/bin/piston --port 8000 > "$1/server_c${c}_r${run}.log" 2>&1 &
   pid=$!

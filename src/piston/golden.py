@@ -11,7 +11,7 @@ from pathlib import Path
 from dyno.load import load_prompts
 
 from .runner import DEFAULT_MODEL, Runner
-from .server import Sequence
+from .sequence import Sequence
 
 GOLDEN_PATH = Path(__file__).resolve().parents[2] / "tests" / "golden" / "m2_greedy.json"
 

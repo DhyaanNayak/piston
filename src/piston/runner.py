@@ -4,19 +4,20 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Iterator
-from typing import TYPE_CHECKING
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 
 from .sampling import sample
-
-if TYPE_CHECKING:
-    from .server import Sequence
+from .sequence import Sequence
 
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REPLACEMENT_CHAR = "�"
 MODES = ("kv", "naive")
+# Only the last position's logits pick the next token. Without this the model projects EVERY prompt position onto
+# the 151,936-token vocabulary: about 300 KiB per prompt token in fp16 (972 MiB peak at 3,200 tokens, more than the
+# whole KV cache). HF generate passes the same value. M3 finding H.
+LOGITS_TO_KEEP = 1
 
 
 class IncrementalDetokenizer:
@@ -120,11 +121,11 @@ class Runner:
                 t0 = self._now()
                 ids = torch.tensor([seq.prompt_ids if step == 0 else [token]], device=self.device)
                 with torch.inference_mode():
-                    if step == 0:
-                        out = self.model(ids, use_cache=True)  # prefill: the whole prompt, builds the cache
+                    if step == 0:  # prefill: the whole prompt, builds the cache
+                        out = self.model(ids, use_cache=True, logits_to_keep=LOGITS_TO_KEEP)
                         seq.cache = out.cache
                     else:  # decode: ONLY the newest token; the cache holds everything before it
-                        out = self.model(ids, cache=seq.cache, use_cache=True)
+                        out = self.model(ids, cache=seq.cache, use_cache=True, logits_to_keep=LOGITS_TO_KEEP)
                     token = sample(out.logits[0, -1], seq.sampling, gen)
                 dt = self._now() - t0
                 if step == 0:
@@ -146,7 +147,7 @@ class Runner:
             t0 = self._now()
             ids = torch.tensor([seq.prompt_ids + seq.output_ids], device=self.device)
             with torch.inference_mode():
-                logits = self.model(ids).logits  # full sequence, every step
+                logits = self.model(ids, logits_to_keep=LOGITS_TO_KEEP).logits  # full sequence, every step
                 token = sample(logits[0, -1], seq.sampling, gen)
             dt = self._now() - t0
             if step == 0:

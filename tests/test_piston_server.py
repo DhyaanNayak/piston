@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import torch  # noqa: E402
 from piston.sampling import sample  # noqa: E402
-from piston.server import Job, Sequence, _post, _worker, create_app  # noqa: E402
+from piston.sequence import Sequence  # noqa: E402
+from piston.server import Job, _post, _worker, create_app  # noqa: E402
 
 
 class FakeDetok:

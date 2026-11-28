@@ -47,6 +47,7 @@ trusted.
 | E | dyno plot merged piston-m2 and piston-m3 into one line | First comparison plot | Fixed, test added |
 | F | Bench script: `pgrep -f` matched itself, then two loops on one port | Live | Fixed (flock, port checks); results quarantined |
 | G | `nvidia-smi` memory is unreliable under WSL2 | Peak VRAM below idle + weights | Not used for memory claims; cause unknown |
+| H | Prefill computed logits for every prompt position (972 MiB at 3,200 tokens) | Pre-M4 review against HF `generate` | Fixed (`logits_to_keep=1`), test added, c1 re-benchmarked |
 
 ## Predictions from Milestone 2, checked
 
@@ -94,6 +95,8 @@ Mean of 3 runs per level, server restarted before every run, 9 runs on commit a2
 | 1600 | 74.59 | 25.52 | 74.88 |
 | 3200 | 152.96 | 24.49 | 151.78 |
 
+- These Prefill and Naive full pass columns were measured before finding H: both include projecting every
+  position onto the vocabulary. See H for the corrected numbers.
 - Below about 800 tokens every pass sits on a 25 to 33 ms floor. It is launch/CPU-bound, as M2 found.
 - Prefill grows roughly linearly above 800 (70 ms at 1500, 153 ms at 3200). So TTFT scales with prompt length.
 - The KV decode step stays flat out to 3200 tokens while the naive pass reaches 152 ms. At long contexts the cache is
@@ -225,6 +228,45 @@ earlier) plus the model weights (950 MiB allocated, 992 reserved by torch). Afte
 
 **Consequence.** Treat dyno's `peak_vram_mib` under WSL2 as unreliable. Use `torch.cuda.memory_allocated` and
 `mem_get_info` inside the engine for memory claims.
+
+## H. Prefill computed logits for every prompt position
+
+**Expected.** Prefill costs one forward pass over the prompt, and its memory is weights plus KV cache plus a little
+activation memory.
+
+**What happened.** Reading the runner against HF `generate` before Milestone 4: our prefill called
+`model(ids, use_cache=True)` with no `logits_to_keep`. The model then multiplies the final hidden state of *every*
+prompt position by the output matrix (the "LM head", hidden size 896 to vocabulary 151,936). That gives a
+`[1, prompt_len, 151936]` fp16 tensor, about 297 KiB per prompt token, of which we read only the last row. HF
+`generate` passes `logits_to_keep=1` itself (`transformers/generation/utils.py:2952`), so our strict check was
+comparing against a cheaper computation. The naive loop had the same overhead on every pass.
+
+Measured on 2026-11-28 (random token ids, median of 5, `torch.cuda.synchronize` timing, peak
+`max_memory_allocated` above the weights):
+
+| Prompt tokens | All logits | `logits_to_keep=1` |
+|---|---|---|
+| 50 | 50.1 ms, +16 MiB | 40.7 ms, +3 MiB |
+| 1,500 | 98.9 ms, +456 MiB | 78.8 ms, +74 MiB |
+| 3,200 | 218.8 ms, +972 MiB | 125.3 ms, +150 MiB |
+
+These absolute times are higher than the "Prefill and decode timing" table above (153 ms at 3,200), a different
+script and run; compare within this table only.
+
+**Why it matters.** At 3,200 tokens the logits are 6.5 times the peak of the fixed pass, and they would use 20
+times the memory of that prompt's KV cache (38 MiB). Milestone 4's admission control caps cached tokens to prevent
+out-of-memory crashes, but the logits were the larger term: 16 long prompts prefilled together, or one prompt near
+the 32k limit the server accepts (about 9.3 GB of logits), would not fit in 8 GB.
+
+**Fix.** `LOGITS_TO_KEEP = 1` in `runner.py`, passed on every forward in both modes. Greedy outputs did not change:
+the naive loop still matches the golden file exactly, both strict checks pass, and KV against golden shows the same 4
+near-ties. Test `test_every_forward_keeps_only_last_position_logits` records the logits shape of every pass;
+setting the constant to 0 (keep all) makes both cases fail. Re-benchmark at c1: see `docs/measurements.md`.
+
+**Concept.** The *LM head* turns the final hidden state into one score per vocabulary token. It is one of the
+largest matrices in a small model (136M of Qwen 0.5B's 494M parameters, tied with the input embedding), and only the
+position that predicts the next token needs it. Prefill needs every position's keys and values, not every
+position's logits.
 
 ## Still unexplained
 

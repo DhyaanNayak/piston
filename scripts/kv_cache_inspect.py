@@ -1,7 +1,7 @@
 """Inspect the KV cache: per-layer shapes growing by one per decode step, and bytes/token by hand vs measured."""
 import torch
 from piston.runner import Runner
-from piston.server import Sequence
+from piston.sequence import Sequence
 
 r = Runner()
 cfg = r.model.config

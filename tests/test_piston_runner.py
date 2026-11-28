@@ -9,7 +9,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("transformers")
 
 from dyno.load import load_prompts  # noqa: E402
-from piston.server import Sequence  # noqa: E402
+from piston.sequence import Sequence  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -194,6 +194,27 @@ def test_kv_cache_grows_one_token_per_step(runner):
     gen.close()
     assert seq.cache is None  # freed on close
     assert seq.prefill_s is not None and len(seq.decode_step_s) == 5
+
+
+@pytest.mark.parametrize("mode", ["kv", "naive"])
+def test_every_forward_keeps_only_last_position_logits(runner, mode, monkeypatch):
+    """M3 finding H: without logits_to_keep=1 the prefill builds [1, prompt_len, vocab] logits (972 MiB at 3,200
+    tokens). Every pass, prefill included, must return logits for one position only."""
+    model = runner.model
+    real = type(model).__call__
+    shapes = []
+
+    def spying(self, *a, **kw):
+        out = real(self, *a, **kw)
+        shapes.append(tuple(out.logits.shape))
+        return out
+
+    monkeypatch.setattr(type(model), "__call__", spying)  # undone on teardown, even if the test fails
+    monkeypatch.setattr(runner, "mode", mode)
+    seq = Sequence(runner.encode([{"role": "user", "content": "Write a long story about a dragon."}]), 4)
+    list(runner.generate(seq))
+    assert len(seq.prompt_ids) > 1 and len(shapes) >= 2
+    assert all(s[1] == 1 for s in shapes), shapes
 
 
 def test_sampling_through_runner_is_seeded(runner):
