@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import subprocess
 import sys
@@ -170,3 +171,83 @@ def test_cli_warns_on_low_requests(tmp_path, capsys):
                        "--requests", "4", "--warmup", "0", "--no-vram", "--out", str(tmp_path)])
     assert asyncio.run(go()) == 0
     assert "warning" in capsys.readouterr().err
+
+
+WARM = [{"id": f"w{i}", "messages": [{"role": "user", "content": f"warm{i}"}], "max_tokens": 9} for i in range(2)]
+
+
+def _contents(srv):
+    return [b["messages"][0]["content"] for b in srv.bodies]
+
+
+def test_warmup_prompts_used_only_for_warmup_and_priming():
+    srv, res = run(srv={}, concurrency=2, num_requests=4, warmup=3, warmup_prompts=WARM)
+    got = _contents(srv)
+    assert got[:3] == ["warm0", "warm1", "warm0"]  # warm-up
+    assert sorted(got[3:5]) == ["warm0", "warm1"]  # priming, one per client
+    assert got[5:] == ["0", "1", "2", "0"]
+    assert [r["prompt_id"] for r in res["requests"]] == ["p0", "p1", "p2", "p0"]
+
+
+def test_no_warmup_prompts_reuses_measured_prompts():
+    srv, res = run(srv={}, concurrency=1, num_requests=2, warmup=2)
+    assert _contents(srv)[:2] == ["0", "1"] and res["prompt_files"] is None
+
+
+def test_bad_warmup_prompts_file_rejected(tmp_path, capsys):
+    f = tmp_path / "w.jsonl"
+    f.write_text(json.dumps({"id": "x", "messages": []}) + "\n")
+    rc = main(["run", "--base-url", "http://127.0.0.1:1/v1", "--model", "m", "--engine", "x",
+               "--concurrency", "1", "--warmup-prompts", str(f), "--out", str(tmp_path / "o")])
+    assert rc == 2 and "line 1" in capsys.readouterr().err
+
+
+def test_cli_records_prompt_file_hashes(tmp_path):
+    p, w = tmp_path / "p.jsonl", tmp_path / "w.jsonl"
+    p.write_text(json.dumps(PROMPTS[0]) + "\n")
+    w.write_text(json.dumps(WARM[0]) + "\n")
+
+    async def go():
+        async with fake_server() as srv:
+            rc = await asyncio.to_thread(
+                main, ["run", "--base-url", srv.base_url, "--model", "m", "--engine", "fake", "--concurrency", "1",
+                       "--requests", "2", "--warmup", "1", "--no-vram", "--prompts", str(p),
+                       "--warmup-prompts", str(w), "--out", str(tmp_path / "res")])
+            return rc, srv
+    rc, srv = asyncio.run(go())
+    assert rc == 0 and _contents(srv) == ["warm0", "warm0", "0", "0"]
+    (path,) = (tmp_path / "res").glob("fake_c*.json")
+    pf = json.loads(path.read_text())["prompt_files"]
+    assert pf["prompts"] == {"path": str(p), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+    assert pf["warmup_prompts"] == {"path": str(w), "sha256": hashlib.sha256(w.read_bytes()).hexdigest()}
+
+
+def test_cli_default_prompt_files_metadata(tmp_path):
+    async def go():
+        async with fake_server() as srv:
+            return await asyncio.to_thread(
+                main, ["run", "--base-url", srv.base_url, "--model", "m", "--engine", "fake", "--concurrency", "1",
+                       "--requests", "1", "--warmup", "0", "--no-vram", "--out", str(tmp_path / "res")])
+    assert asyncio.run(go()) == 0
+    (path,) = (tmp_path / "res").glob("fake_c*.json")
+    pf = json.loads(path.read_text())["prompt_files"]
+    assert len(pf["prompts"]["sha256"]) == 64 and pf["warmup_prompts"] is None
+
+
+def test_packaged_workloads_validate():
+    from importlib import resources
+    d = resources.files("dyno") / "workloads"
+    def rows(name):
+        return load_prompts(__import__("pathlib").Path(str(d / name)))
+    sp, spw, sw = rows("shared_prefix.jsonl"), rows("shared_prefix_warmup.jsonl"), rows("standard_warmup.jsonl")
+    assert len(sp) == 20 and len(spw) == 5 and len(sw) == 5
+    assert [r["id"] for r in sp] == [f"sp{i:02d}" for i in range(1, 21)]
+    system = sp[0]["messages"][0]
+    assert system["role"] == "system"
+    for r in sp + spw:
+        assert r["messages"][0] == system and len(r["messages"]) == 2 and r["messages"][1]["role"] == "user"
+        assert r["max_tokens"] == 128
+    users = {r["messages"][1]["content"] for r in sp}
+    assert len(users) == 20 and not users & {r["messages"][1]["content"] for r in spw}
+    std = {r["messages"][0]["content"] for r in load_prompts(None)}
+    assert all(len(r["messages"]) == 1 and r["messages"][0]["content"] not in std for r in sw)

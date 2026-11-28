@@ -74,6 +74,14 @@ def load_prompts(path: Path | None) -> list[dict]:
     return rows
 
 
+def prompt_file_info(path: Path | None) -> dict:
+    """Path and sha256 of the file's raw bytes; the packaged default when path is None."""
+    if path is None:
+        res = resources.files("dyno").joinpath("prompts.jsonl")
+        return {"path": "dyno/prompts.jsonl (packaged)", "sha256": hashlib.sha256(res.read_bytes()).hexdigest()}
+    return {"path": str(path), "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+
+
 def _prompts_sha256(prompts: list[dict]) -> str:
     return hashlib.sha256(json.dumps(prompts, sort_keys=True).encode()).hexdigest()
 
@@ -112,6 +120,8 @@ async def run_load(
     api_key: str | None = None,
     sample_vram: bool = True,
     git_info: dict | None = None,
+    warmup_prompts: list[dict] | None = None,
+    prompt_files: dict | None = None,
 ) -> dict:
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
@@ -124,8 +134,12 @@ async def run_load(
     def max_tokens_for(p: dict) -> int:
         return max_tokens if max_tokens is not None else p.get("max_tokens", FALLBACK_MAX_TOKENS)
 
-    async def one(client: httpx.AsyncClient, i: int, client_id: int, t0: float) -> RequestResult:
-        p = prompts[i % len(prompts)]
+    warm_pool = warmup_prompts if warmup_prompts is not None else prompts
+
+    async def one(
+        client: httpx.AsyncClient, i: int, client_id: int, t0: float, pool: list[dict] = prompts
+    ) -> RequestResult:
+        p = pool[i % len(pool)]
         return await stream_chat(
             client, base_url, model, p["messages"],
             max_tokens=max_tokens_for(p), temperature=TEMPERATURE, t0=t0,
@@ -144,8 +158,8 @@ async def run_load(
     with VramSampler() if sample_vram else nullcontext() as sampler:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout), limits=limits) as client:
             for w in range(warmup):
-                _fail_fast("warm-up", [await one(client, w, 0, time.perf_counter())])
-            primed = await asyncio.gather(*(one(client, c, c, time.perf_counter()) for c in range(concurrency)))
+                _fail_fast("warm-up", [await one(client, w, 0, time.perf_counter(), warm_pool)])
+            primed = await asyncio.gather(*(one(client, c, c, time.perf_counter(), warm_pool) for c in range(concurrency)))
             _fail_fast("priming", list(primed))
             t0 = time.perf_counter()
             async with asyncio.TaskGroup() as tg:
@@ -169,6 +183,7 @@ async def run_load(
         "max_tokens": limits_used.pop() if len(limits_used) == 1 else None,  # None: varies per prompt
         "temperature": TEMPERATURE,
         "prompts_sha256": _prompts_sha256(prompts),
+        "prompt_files": prompt_files,  # {"prompts": {path, sha256}, "warmup_prompts": {path, sha256} | None}
         "git_commit": info["git_commit"],
         "git_dirty": info["git_dirty"],
         "started_at": started_at,
