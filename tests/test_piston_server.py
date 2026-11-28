@@ -390,3 +390,133 @@ def test_shutdown_lets_in_flight_job_finish_then_stops_worker():
     kinds = asyncio.run(run())
     assert kinds == ["start", "token", "token", "token", "token", "token", "done"]
     assert not runner.closed.is_set()  # ran to completion, not abandoned
+
+
+# --- queue backpressure (max_queue): serial scheduler, so the cap is 1 + max_queue = 2 in-flight requests ---
+
+def _post_in_thread(client, results, **extra):
+    def go():
+        results.append(client.post("/v1/chat/completions", json={**BODY, **extra}).status_code)
+
+    t = threading.Thread(target=go)
+    t.start()
+    return t
+
+
+def _fill_cap_then_refuse(client, runner, stream=False):
+    """Two slow requests fill the cap; a third is refused with 503 + Retry-After before it is queued."""
+    runner.n_tokens, runner.slow = 30, 0.05
+    codes: list[int] = []
+    threads = [_post_in_thread(client, codes) for _ in range(2)]
+    assert runner.started.wait(10)
+    time.sleep(0.3)  # let the second request reach the queue
+    r = client.post("/v1/chat/completions", json={**BODY, "stream": stream})
+    for t in threads:
+        t.join(30)
+    return r, codes
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_503_with_retry_after_when_queue_full(stream):
+    runner = FakeRunner()
+    with TestClient(create_app(runner, scheduler="serial", max_queue=1)) as client:
+        r, codes = _fill_cap_then_refuse(client, runner, stream)
+        assert r.status_code == 503 and r.headers["retry-after"] == "1"
+        err = r.json()["error"]
+        assert err["type"] == "server_error" and err["code"] == "queue_full"
+        assert codes == [200, 200]  # the refusal did not disturb the accepted ones
+        assert client.post("/v1/chat/completions", json=BODY).status_code == 200  # space again
+
+
+class ExplodingDetok(FakeDetok):
+    def feed(self, token_id: int) -> str:
+        raise RuntimeError("detok exploded")
+
+
+def _scenario_done(client, runner):
+    assert client.post("/v1/chat/completions", json=BODY).status_code == 200
+
+
+def _scenario_error(client, runner):
+    runner.fail_at = 0
+    assert client.post("/v1/chat/completions", json=BODY).status_code == 500
+    runner.fail_at = None
+
+
+def _scenario_stream_disconnect(client, runner):
+    runner.n_tokens, runner.slow = 1000, 0.01
+    with client.stream("POST", "/v1/chat/completions", json={**BODY, "stream": True, "max_tokens": 1000}) as r:
+        next(r.iter_lines())
+    assert runner.finished.wait(10)
+    runner.finished.clear()
+
+
+def _scenario_handler_exception(client, runner):
+    runner.detokenizer = ExplodingDetok  # raises inside the consumer of run_job, not in the worker
+    assert client.post("/v1/chat/completions", json=BODY).status_code == 500
+    del runner.detokenizer
+
+
+@pytest.mark.parametrize(
+    "scenario", [_scenario_done, _scenario_error, _scenario_stream_disconnect, _scenario_handler_exception]
+)
+def test_in_flight_counter_returns_to_zero(scenario):
+    """A leaked count would shrink the cap: after the scenario two concurrent requests must both still be accepted."""
+    runner = FakeRunner()
+    with TestClient(create_app(runner, scheduler="serial", max_queue=1)) as client:
+        scenario(client, runner)
+        runner.n_tokens, runner.slow = 30, 0.02
+        codes: list[int] = []
+        threads = [_post_in_thread(client, codes) for _ in range(2)]
+        for t in threads:
+            t.join(30)
+        assert codes == [200, 200]
+
+
+def test_queue_and_prefill_limits_are_validated(monkeypatch):
+    import sys
+
+    from piston.server import main
+
+    with pytest.raises(ValueError, match="max_queue must be >= 1"):
+        create_app(FakeRunner(), scheduler="serial", max_queue=0)
+    with pytest.raises(ValueError, match=">= 1"):
+        create_app(FakeRunner(), max_prefill_tokens=0)
+    for flag in ("--max-queue", "--max-prefill-tokens"):
+        monkeypatch.setattr(sys, "argv", ["piston", flag, "0"])
+        with pytest.raises(SystemExit):
+            main()
+
+
+def test_stream_burst_is_capped_exactly_and_counter_returns_to_zero():
+    """Streams reach run_job only after the handler returns; the slot must be reserved in the handler, or the whole
+    burst passes the check. Serial scheduler, max_queue=1: cap 2, so 5 simultaneous streams give 3 refusals."""
+    runner = FakeRunner(n_tokens=30, slow=0.05)
+    codes: list[int] = []
+    with TestClient(create_app(runner, scheduler="serial", max_queue=1)) as client:
+        threads = [_post_in_thread(client, codes, stream=True) for _ in range(5)]
+        for t in threads:
+            t.join(60)
+        assert sorted(codes) == [200, 200, 503, 503, 503]
+        codes.clear()
+        threads = [_post_in_thread(client, codes) for _ in range(2)]  # a leaked slot would refuse one of these
+        for t in threads:
+            t.join(30)
+        assert codes == [200, 200]
+
+
+def test_stream_disconnect_sets_cancelled_without_gc():
+    import gc
+
+    runner = FakeRunner(n_tokens=1000, slow=0.01)
+    gc.disable()
+    try:
+        with TestClient(create_app(runner, scheduler="serial")) as client:
+            with client.stream("POST", "/v1/chat/completions", json={**BODY, "stream": True, "max_tokens": 1000}) as r:
+                next(r.iter_lines())
+            deadline = time.monotonic() + 5
+            while not runner.last_seq.cancelled.is_set() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert runner.last_seq.cancelled.is_set()
+    finally:
+        gc.enable()

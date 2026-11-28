@@ -15,19 +15,21 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, closing
+from contextlib import aclosing, asynccontextmanager, closing
 from typing import Protocol
 
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from .jobs import Job, post
 from .sampling import SEED_LIMIT, TEMPERATURE_MAX, TOP_P_MAX, SamplingParams
 from .sequence import Sequence
 
 DEFAULT_MAX_TOKENS = 256
+DEFAULT_MAX_QUEUE = 64  # requests allowed to wait beyond what the scheduler runs at once; more get a 503
 DISCONNECT_POLL_SECONDS = 0.25
 SCHEDULERS = ("continuous", "serial")
 SHUTDOWN_JOIN_SECONDS = 30.0  # lifespan waits this long for the GPU thread after the shutdown sentinel
@@ -105,11 +107,22 @@ def _chunk(rid: str, created: int, model: str, choices: list[dict], usage: dict 
 
 
 def create_app(
-    runner: EngineRunner, scheduler: str = "continuous", max_batch: int | None = None, max_cache_tokens: int | None = None
+    runner: EngineRunner,
+    scheduler: str = "continuous",
+    max_batch: int | None = None,
+    max_cache_tokens: int | None = None,
+    max_prefill_tokens: int | None = None,
+    max_queue: int = DEFAULT_MAX_QUEUE,
 ) -> FastAPI:
     """scheduler "continuous" needs a real piston Runner (it drives the model directly); "serial" only needs
     runner.generate. max_batch and max_cache_tokens are the continuous scheduler's admission limits; None means
-    piston.scheduler's defaults (resolved here so this module never imports torch for the serial path)."""
+    piston.scheduler's defaults (resolved here so this module never imports torch for the serial path).
+    max_queue bounds the requests waiting behind the running ones: at max_batch + max_queue in flight (1 +
+    max_queue for the serial scheduler) new requests are refused with 503 before they are queued."""
+    if max_queue < 1:
+        raise ValueError(f"max_queue must be >= 1, got {max_queue}")
+    in_flight_cap = 1 + max_queue
+    in_flight = 0  # requests accepted and not yet finished with; only the event-loop thread touches it, so no lock
     jobs: queue.Queue = queue.Queue()
     over_budget = None  # continuous only: (prompt_len, max_tokens) -> refusal message, or None if it fits
     if scheduler == "continuous":
@@ -117,9 +130,14 @@ def create_app(
 
         max_batch = sched.DEFAULT_MAX_BATCH if max_batch is None else max_batch
         max_cache_tokens = sched.DEFAULT_MAX_CACHE_TOKENS if max_cache_tokens is None else max_cache_tokens
-        if max_batch < 1 or max_cache_tokens < 1:
-            raise ValueError(f"max_batch and max_cache_tokens must be >= 1, got {max_batch} and {max_cache_tokens}")
-        target, args = sched.run_scheduler, (runner, jobs, max_batch, max_cache_tokens)
+        max_prefill_tokens = sched.DEFAULT_MAX_PREFILL_TOKENS if max_prefill_tokens is None else max_prefill_tokens
+        if max_batch < 1 or max_cache_tokens < 1 or max_prefill_tokens < 1:
+            raise ValueError(
+                "max_batch, max_cache_tokens and max_prefill_tokens must be >= 1, "
+                f"got {max_batch}, {max_cache_tokens} and {max_prefill_tokens}"
+            )
+        in_flight_cap = max_batch + max_queue
+        target, args = sched.run_scheduler, (runner, jobs, max_batch, max_cache_tokens, max_prefill_tokens)
 
         def over_budget(prompt_len: int, max_tokens: int) -> str | None:
             return sched.over_budget_message(prompt_len, max_tokens, max_cache_tokens)
@@ -212,23 +230,42 @@ def create_app(
             if mean_step_s is not None:
                 timing["piston_decode_ms_mean"] = mean_step_s * 1e3
 
+        nonlocal in_flight
+        # Check and reserve with no await between them, so a burst cannot all pass the check. A stream only reaches
+        # run_job after the handler returns, which is why the slot is held here, not there.
+        if in_flight >= in_flight_cap:
+            msg = f"server busy: {in_flight} requests in flight (limit {in_flight_cap})"
+            body = {"error": {"message": msg, "type": "server_error", "code": "queue_full"}}
+            return JSONResponse(body, status_code=503, headers={"Retry-After": "1"})
+        in_flight += 1
+        released = False
+
+        def release() -> None:  # idempotent: the stream's finally and the response's background task both call it
+            nonlocal in_flight, released
+            if not released:
+                released = True
+                in_flight -= 1
+
         if not req.stream:
             parts: list[str] = []
             finish = "length"
             try:
-                async for kind, value in run_job(job, request):
-                    if kind == "start":
-                        counts["prompt_tokens"] = value
-                    elif kind == "token":
-                        counts["completion_tokens"] += 1
-                        parts.append(detok.feed(value))
-                    elif kind == "timing":
-                        record_timing(value)
-                    else:
-                        finish = value
+                async with aclosing(run_job(job, request)) as events:
+                    async for kind, value in events:
+                        if kind == "start":
+                            counts["prompt_tokens"] = value
+                        elif kind == "token":
+                            counts["completion_tokens"] += 1
+                            parts.append(detok.feed(value))
+                        elif kind == "timing":
+                            record_timing(value)
+                        else:
+                            finish = value
             except Exception as e:
                 logger.exception("request failed")
                 return JSONResponse(error_body(e), status_code=500)
+            finally:
+                release()
             parts.append(detok.flush())
             return JSONResponse(
                 {
@@ -247,22 +284,23 @@ def create_app(
                 }
             )
 
-        async def sse() -> AsyncIterator[str]:
+        async def sse_chunks() -> AsyncIterator[str]:
             yield _chunk(rid, created, model, [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}])
             finish = "length"
             try:
-                async for kind, value in run_job(job):
-                    if kind == "start":
-                        counts["prompt_tokens"] = value
-                    elif kind == "token":
-                        counts["completion_tokens"] += 1
-                        text = detok.feed(value)
-                        if text:  # held-back partial characters produce no chunk
-                            yield _chunk(rid, created, model, [{"index": 0, "delta": {"content": text}, "finish_reason": None}])
-                    elif kind == "timing":
-                        record_timing(value)
-                    else:
-                        finish = value
+                async with aclosing(run_job(job)) as events:  # closed on exit, even when the client leaves mid-stream
+                    async for kind, value in events:
+                        if kind == "start":
+                            counts["prompt_tokens"] = value
+                        elif kind == "token":
+                            counts["completion_tokens"] += 1
+                            text = detok.feed(value)
+                            if text:  # held-back partial characters produce no chunk
+                                yield _chunk(rid, created, model, [{"index": 0, "delta": {"content": text}, "finish_reason": None}])
+                        elif kind == "timing":
+                            record_timing(value)
+                        else:
+                            finish = value
             except Exception as e:  # headers are already sent: report in-band, then end the stream cleanly
                 logger.exception("stream failed")
                 yield f"data: {json.dumps(error_body(e), ensure_ascii=False)}\n\n"
@@ -276,7 +314,20 @@ def create_app(
             yield _chunk(rid, created, model, [], usage())
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        async def sse() -> AsyncIterator[str]:
+            try:
+                async with aclosing(sse_chunks()) as chunks:
+                    async for chunk in chunks:
+                        yield chunk
+            finally:
+                release()
+
+        try:
+            # background: a response that never starts streaming (client gone first) still releases the slot
+            return StreamingResponse(sse(), media_type="text/event-stream", background=BackgroundTask(release))
+        except BaseException:
+            release()
+            raise
 
     return app
 
@@ -290,7 +341,7 @@ def _positive_int(text: str) -> int:
 
 def main() -> None:
     from .runner import DEFAULT_MODEL, MODES, Runner
-    from .scheduler import DEFAULT_MAX_BATCH, DEFAULT_MAX_CACHE_TOKENS
+    from .scheduler import DEFAULT_MAX_BATCH, DEFAULT_MAX_CACHE_TOKENS, DEFAULT_MAX_PREFILL_TOKENS
 
     parser = argparse.ArgumentParser(prog="piston", description="OpenAI-compatible streaming server")
     parser.add_argument("--host", default="127.0.0.1")
@@ -306,6 +357,14 @@ def main() -> None:
     )
     parser.add_argument("--max-batch", type=_positive_int, default=DEFAULT_MAX_BATCH, help="continuous: most rows per step")
     parser.add_argument(
+        "--max-prefill-tokens", type=_positive_int, default=DEFAULT_MAX_PREFILL_TOKENS,
+        help="continuous: cap on newcomers x longest prompt in one prefill forward (a long prompt still runs alone)",
+    )
+    parser.add_argument(
+        "--max-queue", type=_positive_int, default=DEFAULT_MAX_QUEUE,
+        help="requests allowed to wait beyond the running ones; more get HTTP 503 with Retry-After",
+    )
+    parser.add_argument(
         "--max-cache-tokens", type=_positive_int, default=DEFAULT_MAX_CACHE_TOKENS,
         help="continuous: admit while (rows + 1) * longest (prompt + max_tokens) fits in this many cache tokens",
     )
@@ -314,7 +373,10 @@ def main() -> None:
         parser.error("--mode naive needs --scheduler serial (the continuous scheduler always uses the KV cache)")
     # uvicorn configures only its own loggers; without this the per-request timing line is silently dropped.
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
-    app = create_app(Runner(args.model, mode=args.mode), args.scheduler, args.max_batch, args.max_cache_tokens)
+    app = create_app(
+        Runner(args.model, mode=args.mode), args.scheduler, args.max_batch, args.max_cache_tokens,
+        args.max_prefill_tokens, args.max_queue,
+    )
     uvicorn.run(app, host=args.host, port=args.port)
 
 

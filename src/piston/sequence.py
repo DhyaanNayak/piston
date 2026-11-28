@@ -31,3 +31,6 @@ class Sequence:
     decode_step_s: list[float] = field(default_factory=list)  # one entry per later token
     # Continuous scheduler only: rows in the batch at each decode step, parallel to decode_step_s.
     batch_sizes: list[int] = field(default_factory=list)
+    # Continuous scheduler only: wall time between consecutive token emissions (first entry: first to second token),
+    # so it includes any prefill stall that decode_step_s (the forward alone) hides.
+    token_gap_s: list[float] = field(default_factory=list)

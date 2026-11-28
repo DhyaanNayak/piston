@@ -28,6 +28,7 @@ JOIN_TIMEOUT = 10  # seconds the scheduler thread may take to exit after the shu
 ONE_MIB = 1 << 20
 DEFAULT_MAX_BATCH = 32
 DEFAULT_MAX_CACHE_TOKENS = 65536
+DEFAULT_MAX_PREFILL_TOKENS = 2048
 STORY = [{"role": "user", "content": "Write a long story about a dragon."}]
 
 
@@ -50,13 +51,16 @@ def runner():
 class Sched:
     """run_scheduler on a thread, fed from the running event loop."""
 
-    def __init__(self, runner, max_batch=DEFAULT_MAX_BATCH, max_cache_tokens=DEFAULT_MAX_CACHE_TOKENS):
+    def __init__(
+        self, runner, max_batch=DEFAULT_MAX_BATCH, max_cache_tokens=DEFAULT_MAX_CACHE_TOKENS,
+        max_prefill_tokens=DEFAULT_MAX_PREFILL_TOKENS,
+    ):
         from piston.scheduler import run_scheduler
 
         self.loop = asyncio.get_running_loop()
         self.jobs: queue.Queue = queue.Queue()
         self.thread = threading.Thread(
-            target=run_scheduler, args=(runner, self.jobs, max_batch, max_cache_tokens), name="gpu-worker", daemon=True
+            target=run_scheduler, args=(runner, self.jobs, max_batch, max_cache_tokens, max_prefill_tokens), name="gpu-worker", daemon=True
         )
 
     async def __aenter__(self):
@@ -461,8 +465,8 @@ def test_step_failing_after_a_row_finished_sends_one_terminal_event_per_job(runn
 
 
 class _ExplodesOnce(threading.Event):
-    """A cancelled flag whose first is_set() raises: an error escaping _admit after an earlier newcomer was
-    prefilled (no real input reaches that path; this is how the test gets there)."""
+    """A cancelled flag whose first is_set() raises: an error escaping job selection in _admit after an earlier job
+    was already selected (no real input reaches that path; this is how the test gets there)."""
 
     def __init__(self):
         super().__init__()
@@ -475,21 +479,21 @@ class _ExplodesOnce(threading.Event):
         return super().is_set()
 
 
-def test_admit_failure_fails_already_prefilled_newcomers(runner):
+def test_admit_failure_during_selection_loses_no_job(runner):
     ids = [runner.encode(p["messages"]) for p in load_prompts(None)[:2]]
 
     async def run():
-        async with Sched(runner) as sched:
-            loop = asyncio.get_running_loop()
-            a = Job(ids[0], 20, loop, asyncio.Queue())
-            b = Job(ids[1], 20, loop, asyncio.Queue(), cancelled=_ExplodesOnce())
-            sched.jobs.put(a)
-            sched.jobs.put(b)  # usually drained with a; if not, a is mid-batch when b explodes: also an error
+        sched = Sched(runner)
+        loop = asyncio.get_running_loop()
+        a = Job(ids[0], 20, loop, asyncio.Queue())
+        b = Job(ids[1], 20, loop, asyncio.Queue(), cancelled=_ExplodesOnce())
+        sched.jobs.put(a)
+        sched.jobs.put(b)  # both in one turn: a is selected, then b's flag raises
+        async with sched:
             return await collect(a), await collect(b)
 
     a, b = asyncio.run(run())
-    assert terminals(a) == ["error"] and str(a[-1][1]) == "admit failed"
-    assert terminals(b) == ["done"]  # still waiting when admit raised, admitted on the next turn
+    assert terminals(a) == ["done"] and terminals(b) == ["done"]  # both were requeued and admitted on the next turn
 
 
 def test_nonfinite_logits_fail_only_that_row(runner, monkeypatch):
@@ -563,10 +567,10 @@ def test_create_app_and_cli_refuse_non_positive_limits(monkeypatch):
     from piston.server import create_app, main
     from test_piston_server import FakeRunner
 
-    for kw in ({"max_batch": 0}, {"max_cache_tokens": 0}):
+    for kw in ({"max_batch": 0}, {"max_cache_tokens": 0}, {"max_prefill_tokens": 0}):
         with pytest.raises(ValueError, match=">= 1"):
             create_app(FakeRunner(), **kw)
-    for flag in ("--max-batch", "--max-cache-tokens"):
+    for flag in ("--max-batch", "--max-cache-tokens", "--max-prefill-tokens"):
         monkeypatch.setattr(sys, "argv", ["piston", flag, "0"])
         with pytest.raises(SystemExit):
             main()  # argparse refuses before any model is loaded
@@ -586,3 +590,235 @@ def test_over_budget_request_is_400_before_queueing():
             assert err["type"] == "invalid_request_error" and err["code"] == "cache_budget_exceeded"
             assert "cache budget of 10 tokens" in err["message"]
     assert runner.thread_names == []
+
+
+# --- batched admission (M4 finding G), stall attribution ---
+
+@pytest.fixture
+def prefill_spy(monkeypatch):
+    """Row count of every prefill forward the scheduler runs."""
+    import piston.scheduler as scheduler
+
+    real = scheduler.prefill_batch
+    sizes: list[int] = []
+
+    def spying(runner, ids, mask):
+        sizes.append(ids.shape[0])
+        return real(runner, ids, mask)
+
+    monkeypatch.setattr(scheduler, "prefill_batch", spying)
+    return sizes
+
+
+async def burst(runner, plan, **sched_kw):
+    """Queue every (prompt_ids, max_tokens, sampling) before the scheduler thread starts, so the first turn sees the
+    whole burst; returns [(job, events)] in plan order."""
+    sched = Sched(runner, **sched_kw)
+    jobs = [sched.submit(*p) for p in plan]
+    async with sched:
+        return [(j, await collect(j)) for j in jobs]
+
+
+def test_burst_is_prefilled_in_one_forward_and_matches_golden(runner, prefill_spy):
+    prompts = load_prompts(None)[:12]
+    plan = [(runner.encode(p["messages"]), 64, None) for p in prompts]
+    results = asyncio.run(burst(runner, plan, max_prefill_tokens=10**6))
+    assert prefill_spy == [12]
+    assert all(terminals(ev) == ["done"] for _, ev in results)
+    diverged = golden_divergences(runner, [(p["id"], j, ev) for p, (j, ev) in zip(prompts, results)])
+    report("burst admission", diverged, len(prompts))
+    assert not [d for d in diverged if d[2] > NEAR_TIE], diverged
+
+
+def test_prefill_budget_splits_burst_and_still_admits_a_long_prompt(runner, prefill_spy):
+    prompt = runner.encode(STORY)
+    plan = [(prompt, 6, None)] * 5
+    results = asyncio.run(burst(runner, plan, max_prefill_tokens=2 * len(prompt)))
+    assert prefill_spy == [2, 2, 1]
+    assert all(terminals(ev) == ["done"] for _, ev in results)
+    prefill_spy.clear()
+    results = asyncio.run(burst(runner, plan[:3], max_prefill_tokens=1))  # every prompt exceeds the budget alone
+    assert prefill_spy == [1, 1, 1]
+    assert all(terminals(ev) == ["done"] and len(tokens(ev)) == 6 for _, ev in results)
+
+
+def test_group_forward_error_retries_alone_and_only_the_bad_prompt_fails(runner, monkeypatch):
+    import piston.scheduler as scheduler
+
+    real = scheduler.prefill_batch
+    bad = runner.encode([{"role": "user", "content": "poison " * 7}])
+    forwards = []
+
+    def failing(runner, ids, mask):
+        forwards.append(tuple(ids.shape))
+        if ids.shape[0] > 1 or ids.shape[1] == len(bad):  # the group forward, and the bad prompt on its own
+            raise _Boom("bad prompt")
+        return real(runner, ids, mask)
+
+    ps = load_prompts(None)[:3]
+    good = [runner.encode(p["messages"]) for p in ps]
+    before = _allocated()
+
+    async def run():
+        async with Sched(runner) as sched:
+            running = sched.submit(runner.encode(STORY), 60)  # already decoding when the burst arrives
+            while running.out.qsize() < 3:  # start + two tokens: it is in the decode loop
+                await asyncio.sleep(0.01)
+            monkeypatch.setattr(scheduler, "prefill_batch", failing)
+            jobs = [sched.submit(p, 20) for p in (good[0], bad, good[1], good[2])]
+            return await collect(running), [await collect(j) for j in jobs]
+
+    run_ev, (g0, b, g1, g2) = asyncio.run(run())
+    assert terminals(run_ev) == ["done"] and len(tokens(run_ev)) == 60  # the running batch never noticed
+    assert terminals(b) == ["error"] and str(b[-1][1]) == "bad prompt" and b[-1][1].__traceback__ is None
+    assert [terminals(e) for e in (g0, g1, g2)] == [["done"]] * 3
+    assert [len(tokens(e)) for e in (g0, g1, g2)] == [20, 20, 20]
+    assert any(f[0] == 1 and f[1] == len(bad) for f in forwards)
+    assert _allocated() - before < ONE_MIB
+
+
+def test_one_nonfinite_row_in_a_group_fails_alone(runner, prefill_spy, monkeypatch):
+    import piston.scheduler as scheduler
+    from piston.batch import NONFINITE_MESSAGE
+
+    real = scheduler.choose_tokens
+
+    def poisoning(logits, seqs, gens):
+        bad = [i for i, s in enumerate(seqs) if s.sampling.seed == 99 and not s.output_ids]
+        if bad:
+            logits = logits.clone()
+            logits[bad[0]] = float("nan")
+        return real(logits, seqs, gens)
+
+    monkeypatch.setattr(scheduler, "choose_tokens", poisoning)
+    ids = [runner.encode(p["messages"]) for p in load_prompts(None)[:3]]
+    plan = [(ids[0], 20, None), (ids[1], 20, SamplingParams(1.0, 0.9, 99)), (ids[2], 20, None)]
+    before = _allocated()
+    results = asyncio.run(burst(runner, plan))
+    assert prefill_spy == [3]
+    (_, a), (_, bad), (_, c) = results
+    assert terminals(bad) == ["error"] and str(bad[-1][1]) == NONFINITE_MESSAGE and not tokens(bad)
+    assert terminals(a) == terminals(c) == ["done"] and len(tokens(a)) == len(tokens(c)) == 20
+    assert _allocated() - before < ONE_MIB
+
+
+def test_cancel_during_group_prefill_drops_that_row_only(runner, decode_spy, monkeypatch):
+    import piston.scheduler as scheduler
+
+    real = scheduler.prefill_batch
+    victim = {}
+
+    def cancelling(runner, ids, mask):
+        out = real(runner, ids, mask)
+        victim["job"].cancelled.set()  # the client leaves while the group is being prefilled
+        return out
+
+    monkeypatch.setattr(scheduler, "prefill_batch", cancelling)
+    ids = [runner.encode(p["messages"]) for p in load_prompts(None)[:3]]
+    before = _allocated()
+
+    async def run():
+        sched = Sched(runner)
+        jobs = [sched.submit(i, 20) for i in ids]
+        victim["job"] = jobs[1]
+        async with sched:
+            return [await collect(j) for j in (jobs[0], jobs[2])], await collect(jobs[1], cancel_after=1)
+
+    (a, c), v = asyncio.run(run())
+    assert terminals(a) == terminals(c) == ["done"] and len(tokens(a)) == len(tokens(c)) == 20
+    assert terminals(v) == []  # the client left: no terminal event
+    assert decode_spy[0].rows == 3 and all(s.rows == 2 for s in decode_spy[1:])  # dropped by the first step
+    assert _allocated() - before < ONE_MIB
+
+
+def test_shutdown_with_a_prefilled_group_pending_gives_one_terminal_each(runner, monkeypatch):
+    import piston.scheduler as scheduler
+
+    real = scheduler.prefill_batch
+    holder = {}
+
+    def prefill_then_shutdown(runner, ids, mask):
+        out = real(runner, ids, mask)
+        holder["sched"].jobs.put(None)
+        return out
+
+    monkeypatch.setattr(scheduler, "prefill_batch", prefill_then_shutdown)
+    ids = [runner.encode(p["messages"]) for p in load_prompts(None)[:4]]
+    before = _allocated()
+
+    async def run():
+        sched = holder["sched"] = Sched(runner)
+        jobs = [sched.submit(i, 200) for i in ids]
+        async with sched:
+            await asyncio.to_thread(sched.thread.join, JOIN_TIMEOUT)
+            assert not sched.thread.is_alive()
+        await asyncio.sleep(0)
+        out = []
+        while jobs:
+            j = jobs.pop(0)
+            out.append([j.out.get_nowait() for _ in range(j.out.qsize())])
+        return out
+
+    for events in asyncio.run(run()):
+        assert terminals(events) == ["error"] and str(events[-1][1]) == scheduler.SHUTDOWN_MESSAGE
+    assert _allocated() - before < ONE_MIB
+
+
+def test_token_gap_s_has_one_entry_per_later_token_and_is_logged(runner, monkeypatch, caplog):
+    import logging
+
+    import piston.scheduler as scheduler
+
+    seen = []
+    real = scheduler._finish
+    monkeypatch.setattr(scheduler, "_finish", lambda row: (seen.append(row.seq), real(row))[1])
+    ids = [runner.encode(p["messages"]) for p in load_prompts(None)[:3]]
+    with caplog.at_level(logging.INFO, logger="piston.scheduler"):
+        asyncio.run(burst(runner, [(i, n, None) for i, n in zip(ids, (1, 9, 25))]))
+    assert len(seen) == 3
+    for seq in seen:
+        assert len(seq.token_gap_s) == len(seq.output_ids) - 1 and all(g > 0 for g in seq.token_gap_s)
+    done = [r.getMessage() for r in caplog.records if r.getMessage().startswith("request done")]
+    assert len(done) == 3 and sum("token_gap_ms_max=None" in m for m in done) == 1
+    assert sum("token_gap_ms_max=" in m for m in done) == 3
+
+
+def test_row_construction_failure_still_gives_every_job_a_terminal_event(runner, monkeypatch):
+    """Selected jobs have left `waiting`; one whose Row cannot be built must be failed, the others carry on."""
+    real = SamplingParams.make_generator
+
+    def exploding(self, device):
+        if self.seed == 77:
+            raise _Boom("no generator")
+        return real(self, device)
+
+    monkeypatch.setattr(SamplingParams, "make_generator", exploding)
+    ids = [runner.encode(p["messages"]) for p in load_prompts(None)[:3]]
+    plan = [(ids[0], 10, None), (ids[1], 10, SamplingParams(1.0, 0.9, 77)), (ids[2], 10, None)]
+    before = _allocated()
+    (_, a), (_, bad), (_, c) = asyncio.run(burst(runner, plan))
+    assert terminals(bad) == ["error"] and str(bad[-1][1]) == "no generator"
+    assert terminals(a) == terminals(c) == ["done"] and len(tokens(a)) == len(tokens(c)) == 10
+    assert _allocated() - before < ONE_MIB
+
+
+def test_partial_emit_failure_does_not_repeat_a_first_token(runner, monkeypatch):
+    import piston.scheduler as scheduler
+
+    real = scheduler._emit
+    calls = {"n": 0}
+
+    def failing_second(runner, row, token):
+        calls["n"] += 1
+        if calls["n"] == 2:  # row 0's first token is out, row 1's emit blows up
+            raise _Boom("emit failed")
+        return real(runner, row, token)
+
+    monkeypatch.setattr(scheduler, "_emit", failing_second)
+    ids = [runner.encode(p["messages"]) for p in load_prompts(None)[:3]]
+    before = _allocated()
+    results = asyncio.run(burst(runner, [(i, 10, None) for i in ids]))
+    (_, a), (_, b), (_, c) = results
+    assert terminals(a) == ["error"] and len(tokens(a)) == 1  # failed, not retried into a second first token
+    assert terminals(b) == terminals(c) == ["done"] and len(tokens(b)) == len(tokens(c)) == 10
+    assert _allocated() - before < ONE_MIB
