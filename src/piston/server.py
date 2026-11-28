@@ -1,7 +1,7 @@
 """OpenAI-compatible streaming endpoint over a Runner.
 
 One dedicated worker thread owns the GPU; the event loop only moves tokens to clients. The thread runs either the
-continuous batching scheduler (piston.scheduler, default) or the serial loop here, one job at a time (the M3
+continuous batching scheduler (piston.graph_scheduler by default, or piston.scheduler) or the serial loop here, one job at a time (the M3
 reference). Tokens cross threads through loop.call_soon_threadsafe into a per-request asyncio.Queue.
 """
 from __future__ import annotations
@@ -32,8 +32,9 @@ from .sequence import Sequence
 DEFAULT_MAX_TOKENS = 256
 DEFAULT_MAX_QUEUE = 64  # requests allowed to wait beyond what the scheduler runs at once; more get a 503
 DISCONNECT_POLL_SECONDS = 0.25
-SCHEDULERS = ("continuous", "serial")
+SCHEDULERS = ("graph", "continuous", "serial")
 SHUTDOWN_JOIN_SECONDS = 30.0  # lifespan waits this long for the GPU thread after the shutdown sentinel
+SMALL_SLOT_TOKENS = 1024  # graph scheduler: below this many tokens per slot, start-up warns (most chats will not fit)
 logger = logging.getLogger(__name__)
 
 
@@ -116,11 +117,17 @@ def create_app(
     max_prefill_tokens: int | None = None,
     max_queue: int = DEFAULT_MAX_QUEUE,
     prefix_cache_tokens: int | None = None,
+    cuda_graphs: bool = True,
 ) -> FastAPI:
-    """scheduler "continuous" needs a real piston Runner (it drives the model directly); "serial" only needs
-    runner.generate. max_batch and max_cache_tokens are the continuous scheduler's admission limits; None means
-    piston.scheduler's defaults (resolved here so this module never imports torch for the serial path).
-    prefix_cache_tokens is the continuous scheduler's prefix-cache budget in tokens (0 disables; None: the default).
+    """scheduler "graph" (piston.graph_scheduler: fixed cache slots, forward replayed as CUDA graphs) and
+    "continuous" (piston.scheduler, the M4/M5 path over the HF forward) need a real piston Runner (they drive the
+    model directly); "serial" only needs runner.generate. max_batch and max_cache_tokens are the batching
+    schedulers' admission limits; None means piston.scheduler's defaults (resolved here so this module never imports
+    torch for the serial path). For "graph" the cache is max_batch slots of max_cache_tokens // max_batch tokens, and
+    cuda_graphs=False runs the same forward without recording it (for A/B runs and debugging). Start-up waits for
+    the graph scheduler's engine (slots allocated, graphs recorded) before the app serves. The default here is
+    still "continuous"; the CLI's default is "graph".
+    prefix_cache_tokens is the batching schedulers' prefix-cache budget in tokens (0 disables; None: the default).
     max_queue bounds the requests waiting behind the running ones: at max_batch + max_queue in flight (1 +
     max_queue for the serial scheduler) new requests are refused with 503 before they are queued."""
     if max_queue < 1:
@@ -128,8 +135,9 @@ def create_app(
     in_flight_cap = 1 + max_queue
     in_flight = 0  # requests accepted and not yet finished with; only the event-loop thread touches it, so no lock
     jobs: queue.Queue = queue.Queue()
-    over_budget = None  # continuous only: (prompt_len, max_tokens) -> refusal message, or None if it fits
-    if scheduler == "continuous":
+    ready: threading.Event | None = None  # graph only: set when the engine has finished starting
+    over_budget = None  # batching schedulers only: (prompt_len, max_tokens) -> refusal message, or None if it fits
+    if scheduler in ("graph", "continuous"):
         from . import scheduler as sched
 
         max_batch = sched.DEFAULT_MAX_BATCH if max_batch is None else max_batch
@@ -144,20 +152,51 @@ def create_app(
         if prefix_cache_tokens < 0:
             raise ValueError(f"prefix_cache_tokens must be >= 0, got {prefix_cache_tokens}")
         in_flight_cap = max_batch + max_queue
-        target = sched.run_scheduler
         args = (runner, jobs, max_batch, max_cache_tokens, max_prefill_tokens, prefix_cache_tokens)
+        if scheduler == "graph":
+            from . import graph_scheduler
 
-        def over_budget(prompt_len: int, max_tokens: int) -> str | None:
-            return sched.over_budget_message(prompt_len, max_tokens, max_cache_tokens)
+            slot_tokens = graph_scheduler.slot_tokens_for(max_batch, max_cache_tokens, runner.max_context)
+            if slot_tokens < 2:
+                raise ValueError(
+                    f"max_cache_tokens ({max_cache_tokens}) / max_batch ({max_batch}) leaves {slot_tokens} tokens per "
+                    "slot; a slot needs at least 2"
+                )
+            logger.info(
+                "graph scheduler: %d slots of %d tokens (a request's prompt + max_tokens must fit one slot)",
+                max_batch, slot_tokens,
+            )
+            if slot_tokens < SMALL_SLOT_TOKENS:
+                logger.warning(
+                    "slots hold only %d tokens: most chat requests will be refused. Lower --max-batch or raise "
+                    "--max-cache-tokens", slot_tokens,
+                )
+            ready = threading.Event()
+            target, args = graph_scheduler.run_graph_scheduler, (*args, cuda_graphs, ready)
+
+            def over_budget(prompt_len: int, max_tokens: int) -> str | None:
+                return graph_scheduler.over_slot_message(prompt_len, max_tokens, slot_tokens)
+        else:
+            target = sched.run_scheduler
+
+            def over_budget(prompt_len: int, max_tokens: int) -> str | None:
+                return sched.over_budget_message(prompt_len, max_tokens, max_cache_tokens)
     elif scheduler == "serial":
         target, args = _worker, (runner, jobs)
     else:
         raise ValueError(f"scheduler must be one of {SCHEDULERS}, got {scheduler!r}")
 
+    worker: threading.Thread | None = None
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        thread = threading.Thread(target=target, args=args, name="gpu-worker", daemon=True)
+        nonlocal worker
+        worker = thread = threading.Thread(target=target, args=args, name="gpu-worker", daemon=True)
         thread.start()
+        if ready is not None:  # do not accept requests while the engine is still recording its graphs
+            while not await asyncio.to_thread(ready.wait, 0.5):
+                if not thread.is_alive():
+                    break
         yield
         jobs.put(None)
         thread.join(timeout=SHUTDOWN_JOIN_SECONDS)
@@ -205,6 +244,9 @@ def create_app(
     @app.post("/v1/chat/completions")
     async def chat(req: ChatRequest, request: Request):
         """Greedy unless temperature > 0; then temperature/top_p/seed drive sampling (see piston.sampling)."""
+        if worker is not None and not worker.is_alive():  # nothing would ever answer: fail now, not by hanging
+            body = {"error": {"message": "the GPU worker has stopped; restart the server", "type": "server_error"}}
+            return JSONResponse(body, status_code=503)
         try:
             encoded = await asyncio.to_thread(runner.encode_with_prefix, req.messages)
             prompt_ids = encoded.ids  # chat template off the loop
@@ -370,13 +412,18 @@ def main() -> None:
         help="serial scheduler only. kv: KV-cache decoding; naive: re-run the full sequence",
     )
     parser.add_argument(
-        "--scheduler", choices=SCHEDULERS, default="continuous",
-        help="continuous: batch concurrent requests, joining and leaving between steps; serial: one at a time",
+        "--scheduler", choices=SCHEDULERS, default="graph",
+        help="graph: continuous batching over fixed cache slots, forward replayed as CUDA graphs (Milestone 6); "
+        "continuous: the Milestone 4/5 batching scheduler over the Hugging Face forward; serial: one at a time",
     )
-    parser.add_argument("--max-batch", type=_positive_int, default=DEFAULT_MAX_BATCH, help="continuous: most rows per step")
+    parser.add_argument(
+        "--no-cuda-graphs", action="store_true",
+        help="graph: run the same forward without recording and replaying it (for A/B runs and debugging)",
+    )
+    parser.add_argument("--max-batch", type=_positive_int, default=DEFAULT_MAX_BATCH, help="graph, continuous: most rows per step (graph: the number of cache slots)")
     parser.add_argument(
         "--max-prefill-tokens", type=_positive_int, default=DEFAULT_MAX_PREFILL_TOKENS,
-        help="continuous: cap on newcomers x longest prompt in one prefill forward (a long prompt still runs alone)",
+        help="graph, continuous: cap on newcomers x longest prompt in one prefill forward (a long prompt still runs alone)",
     )
     parser.add_argument(
         "--max-queue", type=_positive_int, default=DEFAULT_MAX_QUEUE,
@@ -384,24 +431,27 @@ def main() -> None:
     )
     parser.add_argument(
         "--max-cache-tokens", type=_positive_int, default=DEFAULT_MAX_CACHE_TOKENS,
-        help="continuous: admit while (rows + 1) * longest (prompt + max_tokens) fits in this many cache tokens "
-        "(the prefix store, --prefix-cache-tokens, is outside this budget)",
+        help="graph: total cache tokens, split evenly into --max-batch slots; one request's prompt + max_tokens must "
+        "fit one slot. continuous: admit while (rows + 1) * longest (prompt + max_tokens) fits in this many cache "
+        "tokens. The prefix store (--prefix-cache-tokens) is outside this budget",
     )
     parser.add_argument(
         "--prefix-cache-tokens", type=_non_negative_int, default=DEFAULT_PREFIX_CACHE_TOKENS,
-        help="continuous: token budget of the shared system-prompt KV cache (~12 KiB/token for Qwen2.5-0.5B fp16); "
+        help="graph, continuous: token budget of the shared system-prompt KV cache (~12 KiB/token for Qwen2.5-0.5B fp16); "
         "0 disables. The serial scheduler ignores it",
     )
     args = parser.parse_args()
-    if args.scheduler == "continuous" and args.mode != "kv":
-        parser.error("--mode naive needs --scheduler serial (the continuous scheduler always uses the KV cache)")
+    if args.scheduler != "serial" and args.mode != "kv":
+        parser.error("--mode naive needs --scheduler serial (the batching schedulers always use the KV cache)")
     if args.scheduler == "serial" and args.prefix_cache_tokens != DEFAULT_PREFIX_CACHE_TOKENS:
-        parser.error("--prefix-cache-tokens needs --scheduler continuous (the serial scheduler has no prefix cache)")
+        parser.error("--prefix-cache-tokens needs --scheduler graph or continuous (the serial scheduler has no prefix cache)")
+    if args.scheduler != "graph" and args.no_cuda_graphs:
+        parser.error("--no-cuda-graphs needs --scheduler graph")
     # uvicorn configures only its own loggers; without this the per-request timing line is silently dropped.
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
     app = create_app(
         Runner(args.model, mode=args.mode), args.scheduler, args.max_batch, args.max_cache_tokens,
-        args.max_prefill_tokens, args.max_queue, args.prefix_cache_tokens,
+        args.max_prefill_tokens, args.max_queue, args.prefix_cache_tokens, not args.no_cuda_graphs,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

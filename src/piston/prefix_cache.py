@@ -31,8 +31,10 @@ DEFAULT_PREFIX_CACHE_TOKENS = 16384
 MIN_PREFIX_TOKENS = 16
 logger = logging.getLogger(__name__)
 
-# Per layer, (keys, values), each [1, kv_heads, P, head_dim].
-Layers = "list[tuple[torch.Tensor, torch.Tensor]]"
+# What an entry holds is its owner's business; the store only counts tokens. piston.scheduler (M5) stores, per
+# layer, (keys, values), each [1, kv_heads, P, head_dim], and `build_past` / `store_prefix` below assume that.
+# piston.graph_scheduler (M6) stores one piston.slots.PrefixKV. A store is only ever used by one scheduler.
+Layers = "list[tuple[torch.Tensor, torch.Tensor]] | PrefixKV"
 
 
 @dataclass
