@@ -48,6 +48,7 @@ trusted.
 | F | Bench script: `pgrep -f` matched itself, then two loops on one port | Live | Fixed (flock, port checks); results quarantined |
 | G | `nvidia-smi` memory is unreliable under WSL2 | Peak VRAM below idle + weights | Not used for memory claims; cause unknown |
 | H | Prefill computed logits for every prompt position (972 MiB at 3,200 tokens) | Pre-M4 review against HF `generate` | Fixed (`logits_to_keep=1`), test added, c1 re-benchmarked |
+| I | Same code benchmarked 31.8 then 36.6 tok/s within 30 minutes | Re-bench after H | Baseline taken from a consistent set beside an old-commit recheck; cause unknown |
 
 ## Predictions from Milestone 2, checked
 
@@ -261,14 +262,38 @@ the 32k limit the server accepts (about 9.3 GB of logits), would not fit in 8 GB
 **Fix.** `LOGITS_TO_KEEP = 1` in `runner.py`, passed on every forward in both modes. Greedy outputs did not change:
 the naive loop still matches the golden file exactly, both strict checks pass, and KV against golden shows the same 4
 near-ties. Test `test_every_forward_keeps_only_last_position_logits` records the logits shape of every pass;
-setting the constant to 0 (keep all) makes both cases fail. Re-benchmark at c1: see `docs/measurements.md`.
+setting the constant to 0 (keep all) makes both cases fail. Re-benchmark at c1 (683d755): 36.6 tok/s, TTFT p50 0.031 to 0.033 s, the same within noise as the pre-fix commit. At 40 to 55-token prompts the saving is about 1 ms of prefill, so the fix is about memory and long prompts, not this benchmark. See finding I for how that baseline was obtained.
 
 **Concept.** The *LM head* turns the final hidden state into one score per vocabulary token. It is one of the
 largest matrices in a small model (136M of Qwen 0.5B's 494M parameters, tied with the input embedding), and only the
 position that predicts the next token needs it. Prefill needs every position's keys and values, not every
 position's logits.
 
+## I. The machine drifted 15% within half an hour
+
+**Expected.** The c1 re-bench after H would match M3 (34.9 tok/s) or beat it slightly.
+
+**What happened.** First three runs on 683d755: 32.6 / 30.7 / 32.1 tok/s, and the in-engine decode step median rose
+to 31 to 33 ms (28.8 in the M3 live check). The decode path's only change is a no-op slice, so this looked wrong. An
+interleaved A/B in one process (alternating with and without `logits_to_keep`, 60 rounds) put the code's effect on
+decode at +0.19 ms, under 1%. The pre-fix commit be9119b, benchmarked straight after, gave 31.4, then 36.7, 36.9:
+slow, then fast. 683d755 again: 36.0 / 36.6 / 37.3. Decode step medians tracked tok/s in every run (32.7 ms at
+31.4 tok/s, 25.6 ms at 37.3).
+
+**Cause.** Not identified. The same code moved 15% with nothing changed in the repo. Candidates: laptop power or
+thermal state, GPU clock policy under WSL2, other Windows load. Afterwards the GPU sat at P8 idle, 63 C, on AC power.
+
+**What we did.** The M4 baseline at c1 is the last set (36.6 tok/s, 3.6% spread), measured minutes after be9119b's
+matching fast-phase runs. The slow-phase runs are kept in `results/m3-drift/`, not in the baseline directory.
+
+**Lesson.** A between-commit comparison is only fair if the machine is in the same state for both. When a change
+should not affect a number but does, A/B it interleaved in one process before believing the benchmark, and re-run
+the old commit back-to-back. For M4: log the in-engine decode step (it tracks tok/s), and benchmark the old and new
+commits in the same session.
+
 ## Still unexplained
+
+- **15% machine drift at c1 within 30 minutes** (I).
 
 - **`nvidia-smi` memory readings under WSL2** (G).
 - **50-token prefill 43 ms against 33 ms at 100.** It is the first row of the script, so probably warm-up, but not
@@ -288,4 +313,8 @@ position's logits.
 - Follow-up from review: move `Sequence` out of `server.py` into `piston/sequence.py`; `seq.cache` is typed `object`.
 - KV memory is about 12 KiB/token, so 16 sequences of 256 tokens is about 48 MiB. Memory is not the limit at this
   scale.
-- Measure against `results/piston-m3/`, one `dyno run --concurrency <c>` per level, server restarted every run.
+- Measure against `results/piston-m3h/` at c1 (36.6 tok/s, after finding H) and `results/piston-m3/` at c4/c16, one
+  `dyno run --concurrency <c>` per level, server restarted every run. Given finding I, re-run the M3 commit in the same
+  session as M4 before claiming a speed-up.
+- Done before M4 (683d755): `Sequence` lives in `piston/sequence.py` with `cache: DynamicCache | None`; every forward
+  passes `logits_to_keep=1` (finding H). Batched prefill must keep doing so.
