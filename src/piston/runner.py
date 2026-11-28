@@ -122,7 +122,7 @@ class Runner:
                 with torch.inference_mode():
                     if step == 0:
                         out = self.model(ids, use_cache=True)  # prefill: the whole prompt, builds the cache
-                        seq.cache = out.past_key_values
+                        seq.cache = out.cache
                     else:  # decode: ONLY the newest token; the cache holds everything before it
                         out = self.model(ids, cache=seq.cache, use_cache=True)
                     token = sample(out.logits[0, -1], seq.sampling, gen)

@@ -92,6 +92,21 @@ def test_cli_run_then_plot(tmp_path, capsys):
         assert (tmp_path / "plots" / n).stat().st_size > 0
 
 
+def test_plot_keeps_two_result_sets_of_one_engine_apart(tmp_path):
+    """M3: results/piston-m2 and results/piston-m3 are both engine "piston"; grouping by engine merged them."""
+    from collections import Counter
+
+    from dyno.plot import _label, collect
+
+    for name in ("piston-m2", "piston-m3"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "r.json").write_text(json.dumps({"engine": "piston", "model": "q"}))
+    runs = collect([tmp_path / "piston-m2", tmp_path / "piston-m3"])
+    counts = Counter({"piston": 1})
+    assert {_label(r, True, counts) for r in runs} == {"piston-m2", "piston-m3"}
+    assert {_label(r, False, counts) for r in runs} == {"piston"}  # one path: label stays the engine
+
+
 def test_import_leaves_matplotlib_and_torch_out():
     out = subprocess.run([sys.executable, "-c",
                           "import sys, dyno; print('matplotlib' in sys.modules, 'torch' in sys.modules)"],

@@ -26,7 +26,7 @@ def decode_step(n):
     ids = torch.randint(0, 1000, (1, n), device="cuda")
     tok = torch.randint(0, 1000, (1, 1), device="cuda")
     with torch.inference_mode():
-        cache = m(ids, use_cache=True).past_key_values
+        cache = m(ids, use_cache=True).cache
         def step():
             m(tok, cache=cache, use_cache=True).logits[0, -1].argmax().item()
             cache.crop(-1)  # drop the token just added

@@ -300,6 +300,8 @@ def main() -> None:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--mode", choices=MODES, default="kv", help="kv: KV-cache decoding; naive: re-run the full sequence")
     args = parser.parse_args()
+    # uvicorn configures only its own loggers; without this the per-request timing line is silently dropped.
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
     uvicorn.run(create_app(Runner(args.model, mode=args.mode)), host=args.host, port=args.port)
 
 

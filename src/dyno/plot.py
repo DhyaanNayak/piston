@@ -13,10 +13,19 @@ CHARTS = (
 
 
 def collect(paths: list[Path]) -> list[dict]:
-    files: list[Path] = []
+    """Load result files. Each run gets `_source`: the path argument it came from (directory or file stem), so
+    two result sets of the same engine (e.g. results/piston-m2 vs results/piston-m3) stay separate series."""
+    runs = []
     for p in map(Path, paths):
-        files.extend(sorted(p.glob("*.json")) if p.is_dir() else [p])
-    return [json.loads(f.read_text()) for f in files]
+        files = sorted(p.glob("*.json")) if p.is_dir() else [p]
+        runs.extend({**json.loads(f.read_text()), "_source": p.name if p.is_dir() else p.stem} for f in files)
+    return runs
+
+
+def _label(r: dict, by_source: bool, models_per_engine: Counter) -> str:
+    if by_source:
+        return r["_source"]
+    return f"{r['engine']} ({r['model']})" if models_per_engine[r["engine"]] > 1 else r["engine"]
 
 
 def plot_runs(paths: list[Path], out_dir: Path) -> list[Path]:
@@ -26,22 +35,22 @@ def plot_runs(paths: list[Path], out_dir: Path) -> list[Path]:
     import matplotlib.pyplot as plt
 
     runs = collect(paths)
+    by_source = len(paths) > 1  # several result sets: one series per set, labelled by its directory
+    models_per_engine = Counter(e for e, _ in {(r["engine"], r["model"]) for r in runs})
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     written = []
     for fname, ylabel, getter in CHARTS:
-        series: dict[tuple[str, str], dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
+        series: dict[str, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
         for r in runs:
             if r["summary"]["n_ok"] == 0:
                 continue
             v = getter(r["summary"])
             if v is not None:
-                series[(r["engine"], r["model"])][r["concurrency"]].append(v)
-        models_per_engine = Counter(engine for engine, _ in series)
+                series[_label(r, by_source, models_per_engine)][r["concurrency"]].append(v)
         fig, ax = plt.subplots(figsize=(7, 4.5))
-        for (engine, model), by_c in sorted(series.items()):
+        for label, by_c in sorted(series.items()):
             xs = sorted(by_c)
-            label = f"{engine} ({model})" if models_per_engine[engine] > 1 else engine
             ax.plot(xs, [fmean(by_c[x]) for x in xs], marker="o", label=label)
         ax.set_xscale("log", base=2)
         ax.set_xlabel("Concurrency")
@@ -54,7 +63,7 @@ def plot_runs(paths: list[Path], out_dir: Path) -> list[Path]:
         fig.savefig(path, dpi=120)
         plt.close(fig)
         written.append(path)
-    written.append(_plot_rate_vs_position(plt, runs, out_dir))
+    written.append(_plot_rate_vs_position(plt, runs, out_dir, lambda r: _label(r, by_source, models_per_engine)))
     return written
 
 
@@ -75,7 +84,7 @@ def rate_by_position(chunk_times: list[float], window: int = POSITION_WINDOW) ->
     return out
 
 
-def _plot_rate_vs_position(plt, runs: list[dict], out_dir: Path) -> Path:
+def _plot_rate_vs_position(plt, runs: list[dict], out_dir: Path, label_of) -> Path:
     """Per-stream decode rate against position in the reply, concurrency-1 runs only."""
     series: dict[str, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
     for r in runs:
@@ -84,7 +93,7 @@ def _plot_rate_vs_position(plt, runs: list[dict], out_dir: Path) -> Path:
         for req in r["requests"]:
             if req.get("error") is None:
                 for pos, rate in rate_by_position(req.get("chunk_times") or []):
-                    series[r["engine"]][pos].append(rate)
+                    series[label_of(r)][pos].append(rate)
     fig, ax = plt.subplots(figsize=(7, 4.5))
     for engine, by_pos in sorted(series.items()):
         xs = sorted(by_pos)
