@@ -1,0 +1,267 @@
+# Milestone 5 findings: prefix caching, and piston against llama.cpp and vLLM
+
+Date: 2026-11-28 (one session, 11:13 to 14:02). Model: `Qwen/Qwen2.5-0.5B-Instruct`, float16 in every engine. RTX 5060
+Laptop (8 GB), WSL2. Engine code: commit f55bd1c. Numbers: `docs/measurements.md`; raw JSON in `results/m5/<stage>/`
+and `results/m5/profile_decode_step.json`; charts from `scripts/plot_m5.py` in `results/plots/m5/`, plus dyno's own
+plots in `results/plots/m5/{standard,shared_prefix}/`.
+
+Each finding says what was expected, what happened, the cause, the fix, and the concept behind it. Sections marked
+*hypothesis* were not tested.
+
+## Setup
+
+- **Engines.** piston M2 naive (28d4c10), M3 KV cache (43f33cd), M4 batching (8d61423), M5 prefix cache (f55bd1c,
+  `--prefix-cache-tokens` default 16384, 0 = off). Old piston commits ran from detached worktrees via `PISTON_SRC`;
+  dyno's `git_commit` field is f55bd1c for all runs, the engine commit is in the engine label.
+  llama.cpp b12823 (official CUDA 12.8 build): `llama-server -ngl 99 -np 32 -c 65536 --cache-ram 0`.
+  vLLM 0.34.0 (torch 2.14 cu130, FLASH_ATTN on sm_120): `vllm serve --dtype float16 --gpu-memory-utilization 0.35
+  --max-model-len 4096` (prefix caching, chunked prefill and CUDA graphs are on by default).
+- **Workloads.** *standard*: `src/dyno/prompts.jsonl`, 20 short user prompts, no system message. *shared_prefix*:
+  `src/dyno/workloads/shared_prefix.jsonl`, one support-policy system prompt (rendered system turn 1037 tokens, whole
+  prompts about 1073 tokens) plus 20 questions that demand long answers. Its warm-up file shares the system prompt but
+  not the questions; this fixes the M1 known limit "warm-up reuses measured prompts".
+- **Protocol.** Closed-loop dyno, `max_tokens` 128, 3 warm-up requests (from separate warm-up files), 3 runs per
+  level at concurrency 1/4/16/32, engine restarted before every run (`scripts/bench_engine.sh`), one engine on the GPU
+  at a time. Every run: 0 errors, `git_dirty: false`, and every request produced exactly 128 tokens (checked per
+  request). M2 and M3 are serial, so only c1/4/16 were run for them.
+- **Metrics.** tok/s = dyno's summary throughput (server-reported token counts), mean of 3 runs. Spread =
+  (max - min) / mean. TTFT pXX = mean over the 3 runs of each run's percentile (sorted value at index round(p/100 x (n-1)), the scripts/gap_summary.py convention) of `t_first - t_send`.
+  *TTFT* is time to first token, what the user feels as "it started answering". p50 is the median request, p90 the
+  request that is slower than 90% of the others.
+- **Deviations from the plan.** llama.cpp uses 32 slots (plan: 16) so c32 is a real 32-way run; vLLM uses
+  `--gpu-memory-utilization 0.35` (plan: 0.7), which is enough (1.37 GiB of KV cache for a 0.5B model).
+
+## Summary
+
+Standard workload, tok/s (mean of 3; run-to-run spread is in `docs/measurements.md`):
+
+| Engine | c1 | c4 | c16 | c32 |
+|---|---|---|---|---|
+| piston M2 naive | 35.6 | 34.7 | 34.7 | n/a |
+| piston M3 KV cache | 39.7 | 39.0 | 39.3 | n/a |
+| piston M4 batching | 39.9 | 134.0 | 497.8 | 862.1 |
+| piston M5 | 38.0 | 131.4 | 490.7 | 870.4 |
+| llama.cpp b12823 | 136.8 | 294.2 | 439.1 | 494.7 |
+| vLLM 0.34.0 | 248.8 | 996.9 | 3492.0 | 6110.4 |
+
+Shared-prefix workload, tok/s, with TTFT p50 / p90 in ms:
+
+| Engine | c1 | c4 | c16 | c32 |
+|---|---|---|---|---|
+| piston cache on | 37.8 (40 / 45) | 131.7 (101 / 115) | 501.6 (145 / 155) | 852.8 (205 / 257) |
+| piston cache off | 38.6 (47 / 49) | 127.9 (121 / 132) | 405.1 (130 / 766) | 657.2 (134 / 1535) |
+| llama.cpp | 138.8 (26 / 29) | 317.7 (60 / 71) | 475.5 (116 / 179) | 523.9 (182 / 399) |
+| vLLM | 246.9 (18 / 22) | 953.2 (29 / 34) | 2713.9 (60 / 86) | 4922.6 (80 / 142) |
+
+- Prefix cache: +24% tok/s at c16 and +30% at c32, no change at c1/c4. Median TTFT gets *worse* (145 vs 130 ms at
+  c16, 205 vs 134 at c32), the tail gets far better (p90 155 vs 766, 257 vs 1535).
+- On the standard workload M5 equals M4 within noise (diffs -4.8% to +1.0%, spread up to 14.4%); the cache never hits.
+- vLLM is 6.5x / 7.6x / 7.1x / 7.0x piston M5 at c1/4/16/32. llama.cpp is 3.6x piston at c1 but 0.57x at c32.
+- The gap is launch-bound decode: 4045 aten ops per step at 5.8 us of CPU each is the whole 24 ms step.
+
+Per-level tables with all runs: `docs/measurements.md` and `results/m5/`.
+
+![throughput, all engines](../../results/plots/m5/throughput_log.png)
+
+Log y-axis. The two piston M2/M3 lines are flat (serial); M4/M5 climb with concurrency; llama.cpp flattens after c4;
+vLLM stays about 7x above piston at every level.
+
+## What was built: the prefix cache
+
+- **Prefix caching** reuses work between requests that start with the same tokens. The **KV cache** (M3) stores each
+  token's attention keys and values so a decode step does not recompute the past; a prefix cache keeps the KV of a
+  shared prompt start (here the system prompt) so a new request prefills only the tokens after it.
+- Key = the rendered system turn only (not arbitrary token prefixes). One entry for this workload: 1037 tokens, 12
+  KiB per token, about 12 MiB. A hit copies the stored KV into the request's cache and prefills the suffix (about
+  33 to 35 tokens per request instead of 1073).
+- Limits: requests without a system message get Qwen's default system turn but `prefix_len` 0, so they are not
+  cached; no multi-turn history reuse; a cold burst is all misses (first group).
+- Cache stats at c16, run 1: hits=82, misses=1, reused_tokens=85034, 1 entry of 1037 tokens.
+
+## Findings
+
+### A. Admission counted the full prompt (review, MAJOR)
+
+**Expected.** A cache hit makes prefill cheap, so many hit requests should share one prefill forward.
+**Happened.** Admission budgeted the full prompt length (about 1073 padded tokens against `--max-prefill-tokens`
+2048), so even a hit counted as 1073 tokens and only one request was admitted per scheduler turn: 1 row per forward.
+**Fix.** Admission counts only the suffix of hit rows. **Concept.** A budget must charge what the work really costs;
+budgeting the pre-optimisation cost silently cancels the optimisation. This is the fix that produced the c16/c32 gain
+(finding D).
+
+### B. A NaN row stored a poisoned prefix (review, MAJOR)
+
+**Happened.** A request whose prefill produced non-finite values could still insert its KV into the prefix cache,
+so every later request that hit that entry would inherit the poison. **Fix.** Only rows with finite logits
+store their prefix (`_prefill_group` in `scheduler.py`). **Concept.** A cache turns one bad result into many; validate before you store, as with the NaN
+logits of M4 finding D.
+
+### C. A failing cache entry was retried forever (review, MAJOR)
+
+**Happened.** If using an entry raised, the entry stayed in the cache and the next request tried it again and failed
+again. **Fix.** A failing entry is discarded (`PrefixStore.discard`), so a retry cannot hit it again. **Concept.** A cache
+must be able to evict what is broken, not only what is old. Failure-path tests are required for every engine change
+(CLAUDE.md); M2 had the same lesson.
+
+### Workload fix: answers stopped early
+
+First draft of the shared-prefix questions: answers ended at 11 to 66 tokens, so `max_tokens` 128 was not reached
+and tok/s would have mixed unequal work. Questions were rewritten to demand long answers; now every request emits
+exactly 128 tokens (checked per request, all runs). **Concept.** Equal output length is part of a fair benchmark,
+and "all requests hit the limit" is a check you can script.
+
+### D. Cache on vs off: median worse, tail better
+
+**Expected (perf reviewer).** c16 TTFT p50 on about 120 to 200 ms vs off 450 to 550 ms; c1 on 40 to 50 vs off 45 to
+55 ms.
+**Happened.** c1: 40 vs 47 ms (held). c16 off p50 was 130 ms, not 450 to 550 (wrong); p90 766 ms (the tail matched).
+On: p50 145, p90 155. c32: off 134 / 1535, on 205 / 257.
+
+![cache on vs off](../../results/plots/m5/prefix_on_off.png)
+![TTFT, shared prefix, all engines](../../results/plots/m5/shared_prefix_ttft.png)
+
+**Cause, from server logs.**
+- *Off*: every prefill forward has rows=1 and about 1073 tokens, median `prefill_ms` 41.2. The admission budget fits
+  one prompt per turn. **Closed-loop desync**: in a closed-loop generator each client sends its next request when its
+  last one finishes, so after the first burst clients drift apart (about 73 ms apart here). Rounds 1 to 3 (75% of
+  requests) therefore arrive one at a time and see a flat TTFT of about 125 to 130 ms. The p90 is the start burst
+  (round 0): 16 or 32 requests arrive within 7 to 17 ms and are prefilled serially at 41 ms each. c16 round-0 TTFT
+  78 to 1112 ms; c32 135 to 2252 ms (max 2474).
+- *On*: admission counts suffixes, so many hits share a forward. c16 histogram of rows per forward {1: 5, 15: 5},
+  about 290 tokens per forward; c32 1 to 31 rows, about 400 tokens per forward on average, max 1136. Median
+  `prefill_ms` 46 (c16) and 66 to 83 (c32). Clients stay near lockstep, and each group member waits for the group's
+  forward plus the first decode step at batch 16 to 32. TTFT is uniform: c16 134 to 152 ms, c32 195 to 240 ms. So the
+  median is higher than off (everyone waits for the group) and the tail much lower (nobody waits behind 30 serial
+  prefills).
+- *Throughput*: suffix-only prefill is about 33 to 35 tokens per request instead of 1073, hence +24% and +30%.
+- *c1 saving is small*: a live c4 check showed a steady-state hit prefill of median 33.4 ms (min 31.6) vs about 41 ms
+  for a full 1073-token prefill. A 35-token forward still pays the roughly 30 ms launch floor (M3/M4).
+
+**Concept.** A median hides a start-up burst: closed-loop load generators desynchronise, so the median measures the
+steady state and the p90 the first wave. Report both. The prediction failed because it assumed all requests queue
+like the first burst. An open-loop generator (fixed arrival rate) would not desynchronise; see Implications.
+
+### E. Comparison with llama.cpp and vLLM
+
+**Expected (M4).** piston at c16/c32 would be well below vLLM.
+**Happened.** vLLM is 7.0x to 7.6x piston at c4 and above (6.5x at c1). llama.cpp beats piston by 3.6x at c1 and 2.2x
+at c4, then falls behind: 0.89x at c16, 0.57x at c32.
+- llama.cpp scaling is almost linear in slots: per-slot ms/token median 7.2 (c1), 11.8 to 14.3 (c4), 35.1 to 35.9
+  (c16), 63.1 to 64.1 (c32). c x 1000 / ms predicts 138, 446 to 455, 499 to 507 tok/s at c1/c16/c32, equal to
+  measured. About 1.8 ms marginal per extra slot: batching amortises little. *Hypothesis, unproven:* f16 small-batch
+  matmul or per-sequence attention with `kv_unified=false` does not amortise. Check with `llama-bench` or `-kvu`.
+- llama.cpp c4 spread 19.3% (269.2 / 326.0 / 287.2) while c1/c16/c32 spread 1 to 2%. Logs: run 1 was a cold start (38-token
+  prompts prefilled in about 1255 ms, early slots 26 ms/token vs about 10, total prefill 5959 ms vs about 1600 in runs
+  2 and 3). Per-token medians 14.3 / 11.8 / 13.8 ms predict 279 / 340 / 290, measured 269 / 326 / 287. This is not an
+  Ollama-style level-order effect (engines restart every run); 3 warm-up requests look insufficient for llama.cpp
+  at c4, *hypothesis, unproven*.
+- vLLM prefix cache works: in a separate short c4 shared-prefix run (not timed), `/metrics` showed
+  `prefix_cache_queries_total` 28973, `hits_total` 26624 (91.9% of prompt tokens).
+- vLLM drops 22% at c16 and 19% at c32 from standard to shared-prefix, c1 equal. *Hypothesis:* KV reads per decode
+  step, 12,288 B/token x 32 x 1100 = about 430 MB per step, about 1.1 ms at about 400 GB/s; the implied step is 5.2 ms
+  (32 / 6110) vs 6.5 ms (32 / 4923). Not excluded: suffix prefills interleaved with decode.
+- piston's decode step does not depend on context length: median per-request `decode_step_ms_mean` at c32 is 33.0
+  (standard, 47-token prompts), 32.9 (cache on) and 31.8 ms (cache off, 1073-token prompts); at c1 24.9 / 25.3 /
+  24.9. Confirms M3/M4.
+
+### F. Where the gap comes from: the decode step is launch-bound
+
+Measured with `scripts/profile_decode_step.py --steps 30` (text `~/bench-logs/m5/profile.txt`, JSON
+`results/m5/profile_decode_step.json`), context about 1100 tokens:
+
+| B | decode_batch issue | forward wall | cuda-Event | choose_tokens | scheduler._step | aten ops | issue CPU per op |
+|---|---|---|---|---|---|---|---|
+| 1 | 23.96 ms | 24.68 | 24.61 | 0.35 | 24.34 | 4087 | 5.9 us |
+| 16 | 24.53 | 25.53 | 25.46 | 0.33 | 25.85 | 4087 | 6.0 us |
+| 32 | 23.41 | 24.17 | 24.11 | 0.40 | 25.95 | 4045 | 5.8 us |
+
+The step costs the same at B=1, 16 and 32. **Launch-bound** means the GPU finishes each small kernel faster than the
+CPU (Python plus PyTorch dispatch) can issue the next one, so the GPU waits and the step time is the CPU issue time:
+4045 ops x 5.8 us = 23.5 ms, which is the step. That is why batching is nearly free (M4) and why a bigger batch buys
+throughput.
+
+Breakdown at B=32 (the profiled step takes 62.23 ms because the profiler itself slows issue; use the shares, not the
+milliseconds): decoder layers 91.6% (inside: attention 49.8% = q/k/v/o projections 20.3% + rotary/cache cat/sdpa
+29.5%; RMSNorm 21.8%; MLP 12.1%; residual adds 7.9%), sampling 2.2%, mask/position bookkeeping 3.2%, embedding 0.5%,
+rotary 0.9%, lm_head 0.1%, python/other 1.2%. Top ops by count: `addmm` x72, `mul` x222, `mm` x97, `copy_` x108,
+`add` x145, `cat` x99.
+
+**The plan's four candidate causes, ranked by evidence:**
+1. **Compiled or fused kernels / graph replay (main cause).** 4045 launches per step is the number. vLLM's implied
+   step is about 5.2 ms at B=32 against piston's 24 to 33. Its design (not measured here): CUDA graphs replay the whole
+   step from one launch, fused kernels (RMSNorm plus residual, fused rotary, FlashAttention over paged KV), and no
+   per-step Python. llama.cpp's 7.2 ms/token at c1 comes from a compiled C++ graph with far fewer launches (its design,
+   not measured). RMSNorm (21.8%) and residual adds (7.9%) are unfused elementwise chains and are the cheapest targets.
+2. **Per-step Python in the scheduler.** Small: `scheduler._step` minus forward wall minus sampling is 25.95 - 24.17 -
+   0.40 = 1.38 ms at B=32 (about 5%).
+3. **Cache copies on membership change.** Cannot be ranked from this profile; the profile is steady-state. `aten::cat`
+   runs 99 times per step; 48 are probably the per-layer K/V appends (24 layers x K and V), *not verified in the
+   JSON*, so do not claim it.
+4. **Prefill blocking decode streams (M4 G).** Not part of the decode step; it affects the tail, which finding D shows
+   moving with the admission policy.
+
+**Concept.** *CUDA graphs* record a sequence of GPU launches once and replay it with a single launch, removing the
+per-kernel CPU cost. *Paged attention* (vLLM) stores KV in fixed-size blocks so memory is not reserved per
+max-length sequence and prefixes can be shared by block. Both are vLLM's known designs; we did not run them in
+isolation.
+
+### G. The 26.7 vs 38 ms decode step is probably profiler inflation
+
+M2/M3 never reconciled a 26.7 ms step with a 38 ms figure. The profile now shows B=1 issue 24.13 ms, wall 24.91,
+cuda-Event 24.84 (sanity run), while the profiled step at B=1 is 78.57 ms. The 38 ms was likely profiler or harness
+inflation. Strength: consistent with these numbers, not re-run with the old script.
+
+## Predictions from M1 to M4, checked
+
+| Prediction | Result |
+|---|---|
+| M4: prefix caching helps little with dyno's prompts (prefill 30 to 40 ms, launch-bound) | **Held** for c1 (TTFT 47 to 40 ms, -15%) and for the standard workload (M5 = M4 within noise, cache hits 0). The gain at c16/c32 came from admission batching, which it did not anticipate. |
+| M4: c32 about doubles c16 in static; continuous gains less | **Held.** 862.1 / 497.8 = 1.73x. |
+| M4: the 1760-token c32 group forward may not be launch-bound | Decode step 33.0 ms at c32 vs 24.9 at c1 (m5-std logs): mostly still launch-bound; c32 p50 TTFT 168 ms. |
+| Perf reviewer (this run): c16 off p50 450 to 550 ms | **Wrong:** 130 ms (closed-loop desync, finding D). p90 766 ms matched the idea. c1 on 40 to 50 vs off 45 to 55: held (40 vs 47). |
+| M1: check whether plain llama-server shows Ollama's level-order effect | No: restarts every run; the c4 spread has a cold-start cause (finding E). |
+| M1: warm-up reusing measured prompts will favour prefix-caching engines | Fixed by `dyno --warmup-prompts` (3e22de6); priming requests also use warm-up prompts. |
+| M2/M3: 26.7 vs 38 ms step never reconciled | Probably profiler inflation (finding G). |
+
+## Tooling notes
+
+- vLLM's compile cache cut a restart to about 9 s; the first start is far slower. `bench_engine.sh` waits up to 600 s.
+- A vLLM server started under `setsid` during install was left running as a ghost and held the GPU. `bench_engine.sh`
+  tracks the PID it started and its children (`pgrep -P`), never command text, and aborts if the port stays busy.
+- llama.cpp `-c` is the total context shared by all slots: `-c 65536 -np 32` = 32 slots x 2048. `--cache-ram 0`
+  disables the host prompt cache so slots only reuse their own (`cache_prompt` is on by default).
+- `torch.cuda.Event` timing works under WSL2 and agrees with synchronised wall time within 0.1 ms; only
+  `torch.profiler`'s GPU side is blind (no CUPTI, so "launch events 0").
+- `nvidia-smi` memory is still unreliable here (M3 finding G); no VRAM claims are made from dyno's `peak_vram_mib`.
+
+## Still unexplained
+
+- **Why llama.cpp batches so poorly** (1.8 ms per extra slot): hypothesis only (finding E).
+- **vLLM's 19 to 22% drop with shared prefix at c16/c32**: KV-read hypothesis, interleaved prefill not excluded.
+- **llama.cpp c4 run 1 slowness**: cold start in the logs; whether more warm-up removes it is untested.
+- **Where cat calls come from** (finding F, candidate 3).
+- **Machine slow/fast phases** (M3 finding I, M4 finding I): not measured this session, cause still unknown.
+
+## Implications and what to build next
+
+- **CUDA graphs or `torch.compile` for the decode step.** The single biggest lever: 4045 launches per step is the
+  whole step. Needs a static-shape cache (fixed batch slots) because graphs need fixed shapes; that pairs with a
+  paged or preallocated cache. Prediction: step time falls toward the GPU-bound floor, which this profile does not show.
+- **Chunked prefill** so a long prefill does not stall decoding streams (M4 G), and so admission budgets stop
+  mattering for tails.
+- **Paged cache.** Removes cat/evict surgery and enables block-level prefix sharing.
+- **Wider prefix caching:** the default system prompt (requests without a system message), multi-turn history reuse
+  (key on token prefixes, not only the rendered system turn).
+- **Open-loop load generator** in dyno (fixed arrival rate), so the median does not hide the start burst and TTFT
+  under load is measured as a real service would see it.
+
+## Appendix: reproduce
+
+```
+ENGINE=piston WORKLOAD=standard scripts/bench_engine.sh <logs> <results>
+ENGINE=vllm WORKLOAD=shared_prefix scripts/bench_engine.sh <logs> <results>
+ENGINE=llamacpp WORKLOAD=standard scripts/bench_engine.sh <logs> <results>
+uv run --extra plot python scripts/plot_m5.py
+```
+vLLM: `uv venv ~/.local/vllm-venv`, install vllm 0.34.0. llama.cpp: official b12823 CUDA 12.8 build, weights via
+`convert_hf_to_gguf.py --outtype f16`. The repo has no README, so this appendix is the reproduction reference.
