@@ -13,6 +13,7 @@ import torch  # noqa: E402
 from piston.sampling import sample  # noqa: E402
 from piston.sequence import Sequence  # noqa: E402
 from piston.jobs import Job, post  # noqa: E402
+from piston.jobs import Encoded  # noqa: E402
 from piston.server import _worker, create_app  # noqa: E402
 
 
@@ -43,11 +44,15 @@ class FakeRunner:
         self.yielded = 0
         self.closed = threading.Event()  # set when the consumer close()s the generator before it finished
         self.encode_error: Exception | None = None
+        self.prefix_len = 0
 
     def encode(self, messages):
         if self.encode_error is not None:
             raise self.encode_error
         return [1, 2, 3, 4]
+
+    def encode_with_prefix(self, messages):
+        return Encoded(self.encode(messages), self.prefix_len)
 
     def detokenizer(self):
         return FakeDetok()

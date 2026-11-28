@@ -13,6 +13,9 @@ surviving rows with index_select and trims leading columns that are padding for 
 the padded length only ever grows. Positions come from the mask (piston.batch.position_ids), so padding never
 shifts a row's rotary positions. Surgery runs only when membership changes, never on a plain step.
 
+A request whose prompt starts with a cached system-turn prefix (piston.prefix_cache) copies that prefix's keys and
+values and prefills only its suffix; the result is an ordinary (cache, mask), so merge and evict need no special case.
+
 Everything here runs on the one GPU thread. The HTTP side only sees Job.out events (piston.jobs.post), and every
 job gets exactly one terminal event ("done" or "error"), unless its client already left.
 """
@@ -31,6 +34,7 @@ import torch.nn.functional as F
 
 from .batch import NONFINITE_MESSAGE, choose_tokens, decode_batch, left_pad, prefill_batch
 from .jobs import Job, post
+from .prefix_cache import PrefixEntry, PrefixStore, build_past, eligible_prefix, group_by_entry
 from .sequence import Sequence
 
 if TYPE_CHECKING:
@@ -184,19 +188,68 @@ def _fail_row(row: _Row, e: BaseException) -> None:
     _fail_job(row.job, e)
 
 
-def _prefill_group(runner: Runner, rows: list[_Row]) -> _Group | None:
-    """Prefill the rows' prompts in one left-padded forward and emit each first token. Returns the rows that
-    continue with their cache and mask (finished and non-finite rows cut out), or None if none continue.
+def _prefill_subgroup(
+    runner: Runner, rows: list[_Row], entry: PrefixEntry | None
+) -> tuple[torch.Tensor, DynamicCache, torch.Tensor]:
+    """One prefill forward: with `entry`, every row starts from the stored prefix and prefills only its suffix
+    (cache columns [prefix | left-padded suffix]); without, the full prompts. Returns (logits, cache, mask)."""
+    pad_id, device = runner.tokenizer.pad_token_id, runner.device
+    if entry is None:
+        ids, mask = left_pad([r.seq.prompt_ids for r in rows], pad_id, device)
+        logits, cache = prefill_batch(runner, ids, mask)
+    else:
+        ids, suffix_mask = left_pad([r.seq.prompt_ids[len(entry.ids) :] for r in rows], pad_id, device)
+        mask = torch.cat([suffix_mask.new_ones(len(rows), len(entry.ids)), suffix_mask], dim=-1)
+        logits, cache = prefill_batch(runner, ids, mask, build_past(runner.model.config, entry, len(rows)))
+    return logits, cache, mask
 
-    A row whose logits are not finite fails alone. Everything that can raise from the forward happens before the
-    first token is posted, so a caller may retry the rows one by one after an exception.
+
+def _prefill_group(runner: Runner, rows: list[_Row], store: PrefixStore) -> _Group | None:
+    """Prefill the rows' prompts and emit each first token. Returns the rows that continue with their cache and mask
+    (finished and non-finite rows cut out), or None if none continue.
+
+    Rows whose system-turn prefix is in `store` are prefilled together from a copy of it (suffix only); the rest in
+    one full forward; the subgroups' caches are merged, so the result is one ordinary (cache, mask). A row whose
+    logits are not finite fails alone, and its prefix is not stored. Everything that can raise from a forward
+    happens before the first token is posted, so a caller may retry the rows one by one after an exception. If a
+    hit forward raises, its entry is discarded first, so the retry prefills in full instead of hitting it again.
     """
-    seqs = [r.seq for r in rows]
     t0 = runner._now()
-    ids, mask = left_pad([s.prompt_ids for s in seqs], runner.tokenizer.pad_token_id, runner.device)
-    logits, cache = prefill_batch(runner, ids, mask)
+    wanted = [store.enabled and eligible_prefix(r.job.prefix_len, len(r.seq.prompt_ids)) for r in rows]
+    entries = [store.peek(r.seq.prompt_ids[: r.job.prefix_len]) if w else None for r, w in zip(rows, wanted)]
+    plan = group_by_entry(entries)
+    order = [i for _, members in plan for i in members]
+    rows, wanted, entries = [rows[i] for i in order], [wanted[i] for i in order], [entries[i] for i in order]
+    results, start = [], 0
+    for entry, members in plan:
+        try:
+            results.append(_prefill_subgroup(runner, rows[start : start + len(members)], entry))
+            start += len(members)
+        except Exception:
+            results.clear()  # a later subgroup failing must not leave the earlier ones' caches pinned
+            if entry is not None:
+                store.discard(entry.ids)
+            raise
+    if store.enabled:
+        store.record([e for e in entries if e is not None], sum(w and e is None for w, e in zip(wanted, entries)))
+    for (entry, members), (_, _, mask) in zip(plan, results):
+        reused = 0 if entry is None else len(entry.ids)
+        logger.info(
+            "prefill forward: rows=%d prefilled_tokens=%d reused_tokens=%d prefix_hits=%d prefix_misses=%d",
+            len(members), int(mask.sum()) - reused * len(members), reused * len(members), store.hits, store.misses,
+        )
+    if len(results) == 1:
+        logits, cache, mask = results[0]
+    else:
+        logits = torch.cat([lg for lg, _, _ in results])
+        cache, mask = merge([(c, m) for _, c, m in results])
+    results = None
+    seqs = [r.seq for r in rows]
     tokens = choose_tokens(logits, seqs, [r.generator for r in rows])
-    dt = runner._now() - t0  # the whole group waited for the one forward
+    for i, (row, token) in enumerate(zip(rows, tokens)):  # only rows with finite logits, so a NaN prefix is never stored
+        if wanted[i] and entries[i] is None and token is not None:
+            store.store_prefix(row.seq.prompt_ids, row.job.prefix_len, cache, i, mask.shape[1] - len(row.seq.prompt_ids))
+    dt = runner._now() - t0  # the whole group waited for the forward(s)
     keep = []
     for i, (row, token) in enumerate(zip(rows, tokens)):
         if token is None:
@@ -215,7 +268,7 @@ def _prefill_group(runner: Runner, rows: list[_Row]) -> _Group | None:
         try:
             cache, mask = evict(cache, mask, keep)
         except Exception as e:  # the first tokens are already out, so a retry would repeat them: fail the survivors
-            logits = ids = tokens = None  # this frame is still running, so clear_frames below cannot free them
+            logits = tokens = None  # this frame is still running, so clear_frames below cannot free them
             cache = mask = None
             logger.exception("evicting finished rows from a prefill group failed")
             traceback.clear_frames(e.__traceback__)
@@ -225,11 +278,21 @@ def _prefill_group(runner: Runner, rows: list[_Row]) -> _Group | None:
     return [rows[i] for i in keep], cache, mask
 
 
-def _prefill_into(runner: Runner, rows: list[_Row], newcomers: list[_Group]) -> None:
+def _prefill_into(runner: Runner, rows: list[_Row], newcomers: list[_Group], store: PrefixStore) -> None:
     """_prefill_group, appending the result to `newcomers`. It exists so the caller's frame never holds the cache in a
     local: a logged exception's traceback keeps that frame (and its locals) alive for as long as the log record."""
-    if (group := _prefill_group(runner, rows)) is not None:
+    if (group := _prefill_group(runner, rows, store)) is not None:
         newcomers.append(group)
+
+
+def _prefill_length(job: Job, store: PrefixStore) -> int:
+    """Tokens the job's prefill forward will process: its suffix if its prefix is stored right now (a peek, no
+    counters), else the whole prompt. Admission sizes the group with this, so hit rows are not charged for the
+    prefix they skip."""
+    n = len(job.prompt_ids)
+    if store.enabled and eligible_prefix(job.prefix_len, n) and store.peek(job.prompt_ids[: job.prefix_len]) is not None:
+        return n - job.prefix_len
+    return n
 
 
 def _admit(
@@ -240,6 +303,7 @@ def _admit(
     max_batch: int,
     max_cache_tokens: int,
     max_prefill_tokens: int,
+    store: PrefixStore,
 ) -> None:
     """Select waiting jobs, in arrival order, while the batch has room, prefill them as one group and append the
     group to `newcomers` (owned by the caller, so if anything here raises, the newcomers so far are still failed).
@@ -248,7 +312,8 @@ def _admit(
     every job selected this turn: the padded cache is at most B rows times the longest row's final length, so this
     bounds cache memory up front. A job that alone exceeds the budget can never run and gets an error. The first job
     that does not fit stops admission (first come, first served: a long request is not starved by short ones behind
-    it). The group's padded prefill size (jobs x longest prompt) is also capped at max_prefill_tokens; the first job
+    it). The group's padded prefill size (jobs x longest prefill length: the suffix only for a job whose prefix is in
+    the store, see _prefill_length) is also capped at max_prefill_tokens; the first job
     is always taken, so a long prompt cannot starve. Jobs left over are admitted on the next turn.
 
     If the group forward raises, each job is retried alone: only the prompt(s) that really fail get an error, and
@@ -272,7 +337,7 @@ def _admit(
             rows = rows_now + len(selected)
             if rows >= max_batch or (rows + 1) * max(longest, need) > max_cache_tokens:
                 break
-            prompt_len = max(longest_prompt, len(job.prompt_ids))
+            prompt_len = max(longest_prompt, _prefill_length(job, store))
             if selected and (len(selected) + 1) * prompt_len > max_prefill_tokens:
                 break
             waiting.popleft()
@@ -298,7 +363,7 @@ def _admit(
         group.append(row)
     states = [r.generator.get_state() if r.generator is not None else None for r in group]
     try:
-        _prefill_into(runner, group, newcomers)
+        _prefill_into(runner, group, newcomers, store)
     except Exception as group_error:
         logger.exception(
             "group prefill failed, retrying alone: prompt_tokens=%s active_rows=%d",
@@ -314,7 +379,7 @@ def _admit(
             if state is not None:
                 row.generator.set_state(state)  # undo any draw the failed attempt made
             try:
-                _prefill_into(runner, [row], newcomers)
+                _prefill_into(runner, [row], newcomers, store)
             except Exception as row_error:  # this job's prompt failed; the running batch is untouched
                 logger.exception(
                     "prefill failed: prompt_tokens=%d max_tokens=%d active_rows=%d",
@@ -358,7 +423,12 @@ def _step(runner: Runner, batch: _Batch) -> _Batch | None:
 
 
 def run_scheduler(
-    runner: Runner, jobs: queue.Queue, max_batch: int, max_cache_tokens: int, max_prefill_tokens: int
+    runner: Runner,
+    jobs: queue.Queue,
+    max_batch: int,
+    max_cache_tokens: int,
+    max_prefill_tokens: int,
+    prefix_cache_tokens: int,
 ) -> None:
     """GPU thread: the continuous batching loop. A None job is the shutdown signal. No job can kill the thread.
 
@@ -369,6 +439,7 @@ def run_scheduler(
     ends (shutdown, or a bug that escapes it), every job it still holds gets an error event and the caches go.
     """
     waiting: deque[Job] = deque()
+    store = PrefixStore(prefix_cache_tokens)
     batch: _Batch | None = None
     newcomers: list[_Group] = []
     stopping = False
@@ -378,7 +449,7 @@ def run_scheduler(
                 try:
                     _admit(
                         runner, waiting, batch.rows if batch else [], newcomers, max_batch, max_cache_tokens,
-                        max_prefill_tokens,
+                        max_prefill_tokens, store,
                     )
                     # A newcomer that left while prefilling stays in its group: _step drops cancelled rows.
                     if newcomers:
@@ -405,6 +476,9 @@ def run_scheduler(
             _fail_row(row, stop)
         batch = None
         newcomers.clear()
+        if store.enabled:
+            logger.info(store.summary())
+        store.clear()
         _intake(jobs, waiting, block=False)  # jobs queued behind the sentinel
         for job in waiting:
             _fail_job(job, stop)

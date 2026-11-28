@@ -8,6 +8,7 @@ from collections.abc import Iterator
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 
+from .jobs import Encoded
 from .sampling import sample
 from .sequence import Sequence
 
@@ -87,10 +88,25 @@ class Runner:
             raise ValueError(f"{model_id}: no eos_token_id in generation_config or tokenizer")
         self.eos_ids: set[int] = set(eos if isinstance(eos, list) else [eos])
 
-    def encode(self, messages: list[dict]) -> list[int]:
+    def _render(self, messages: list[dict], add_generation_prompt: bool) -> list[int]:
         with self.tokenizer_lock:
-            ids = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True)
+            ids = self.tokenizer.apply_chat_template(messages, add_generation_prompt=add_generation_prompt, tokenize=True)
         return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
+
+    def encode(self, messages: list[dict]) -> list[int]:
+        return self._render(messages, add_generation_prompt=True)
+
+    def encode_with_prefix(self, messages: list[dict]) -> Encoded:
+        """Prompt ids and prefix_len: prefix_len is the token length of the leading system turn when the prompt has
+        more turns after it and that turn's own rendering is a strict prefix of the prompt, else 0. The prefix is
+        what the scheduler may cache: it must be token-identical across requests that share the system message.
+        Known limit: with no system message the template adds Qwen's default system turn, but prefix_len stays 0."""
+        ids = self.encode(messages)
+        if len(messages) > 1 and messages[0].get("role") == "system":
+            head = self._render(messages[:1], add_generation_prompt=False)
+            if len(head) < len(ids) and ids[: len(head)] == head:
+                return Encoded(ids, len(head))
+        return Encoded(ids)
 
     def detokenizer(self) -> IncrementalDetokenizer:
         return IncrementalDetokenizer(self.tokenizer, self.tokenizer_lock)

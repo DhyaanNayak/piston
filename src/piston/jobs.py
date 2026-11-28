@@ -13,6 +13,14 @@ from .sampling import SamplingParams
 
 
 @dataclass
+class Encoded:
+    """A rendered prompt and the length of its cacheable leading system turn (0 = none)."""
+
+    ids: list[int]
+    prefix_len: int = 0
+
+
+@dataclass
 class Job:
     prompt_ids: list[int]
     max_tokens: int
@@ -22,6 +30,7 @@ class Job:
     out: asyncio.Queue
     sampling: SamplingParams = field(default_factory=SamplingParams)
     cancelled: threading.Event = field(default_factory=threading.Event)
+    prefix_len: int = 0  # leading prompt tokens (the system turn) the scheduler may serve from its prefix cache; 0 = none
 
 
 def post(job: Job, event: tuple[str, object]) -> None:

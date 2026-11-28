@@ -44,10 +44,20 @@ def position_ids(mask: torch.Tensor) -> torch.Tensor:
     return (mask.cumsum(-1) - 1).masked_fill(mask == 0, PAD_POSITION)
 
 
-def prefill_batch(runner: Runner, ids: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, DynamicCache]:
-    """One forward over the padded prompts; returns (last-column logits [B, vocab], cache)."""
+def prefill_batch(
+    runner: Runner, ids: torch.Tensor, mask: torch.Tensor, past: DynamicCache | None = None
+) -> tuple[torch.Tensor, DynamicCache]:
+    """One forward over the padded prompts; returns (last-column logits [B, vocab], cache).
+
+    With `past` (prefix caching): the cache already holds the shared prefix's P columns for every row, `ids` is only
+    the left-padded suffix [B, S], and `mask` covers [cache columns | suffix columns] = [B, P + S]. Positions come
+    from the full mask and are sliced to the suffix columns, so they continue after the prefix (cached keys are
+    post-RoPE at 0..P-1). `past` is extended in place and returned.
+    """
+    positions = position_ids(mask)[:, -ids.shape[1] :]
+    extra = {} if past is None else {"cache": past}
     out = runner.model(
-        ids, attention_mask=mask, position_ids=position_ids(mask), use_cache=True, logits_to_keep=LOGITS_TO_KEEP
+        ids, attention_mask=mask, position_ids=positions, use_cache=True, logits_to_keep=LOGITS_TO_KEEP, **extra
     )
     return out.logits[:, -1], out.cache
 

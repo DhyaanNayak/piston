@@ -24,7 +24,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from .jobs import Job, post
+from .jobs import Encoded, Job, post
+from .prefix_cache import DEFAULT_PREFIX_CACHE_TOKENS
 from .sampling import SEED_LIMIT, TEMPERATURE_MAX, TOP_P_MAX, SamplingParams
 from .sequence import Sequence
 
@@ -46,6 +47,7 @@ class EngineRunner(Protocol):
     max_context: int
 
     def encode(self, messages: list[dict]) -> list[int]: ...
+    def encode_with_prefix(self, messages: list[dict]) -> Encoded: ...
     def generate(self, seq: Sequence) -> Iterator[int]: ...
     def detokenizer(self) -> Detokenizer: ...
 
@@ -113,10 +115,12 @@ def create_app(
     max_cache_tokens: int | None = None,
     max_prefill_tokens: int | None = None,
     max_queue: int = DEFAULT_MAX_QUEUE,
+    prefix_cache_tokens: int | None = None,
 ) -> FastAPI:
     """scheduler "continuous" needs a real piston Runner (it drives the model directly); "serial" only needs
     runner.generate. max_batch and max_cache_tokens are the continuous scheduler's admission limits; None means
     piston.scheduler's defaults (resolved here so this module never imports torch for the serial path).
+    prefix_cache_tokens is the continuous scheduler's prefix-cache budget in tokens (0 disables; None: the default).
     max_queue bounds the requests waiting behind the running ones: at max_batch + max_queue in flight (1 +
     max_queue for the serial scheduler) new requests are refused with 503 before they are queued."""
     if max_queue < 1:
@@ -136,8 +140,12 @@ def create_app(
                 "max_batch, max_cache_tokens and max_prefill_tokens must be >= 1, "
                 f"got {max_batch}, {max_cache_tokens} and {max_prefill_tokens}"
             )
+        prefix_cache_tokens = DEFAULT_PREFIX_CACHE_TOKENS if prefix_cache_tokens is None else prefix_cache_tokens
+        if prefix_cache_tokens < 0:
+            raise ValueError(f"prefix_cache_tokens must be >= 0, got {prefix_cache_tokens}")
         in_flight_cap = max_batch + max_queue
-        target, args = sched.run_scheduler, (runner, jobs, max_batch, max_cache_tokens, max_prefill_tokens)
+        target = sched.run_scheduler
+        args = (runner, jobs, max_batch, max_cache_tokens, max_prefill_tokens, prefix_cache_tokens)
 
         def over_budget(prompt_len: int, max_tokens: int) -> str | None:
             return sched.over_budget_message(prompt_len, max_tokens, max_cache_tokens)
@@ -198,7 +206,8 @@ def create_app(
     async def chat(req: ChatRequest, request: Request):
         """Greedy unless temperature > 0; then temperature/top_p/seed drive sampling (see piston.sampling)."""
         try:
-            prompt_ids = await asyncio.to_thread(runner.encode, req.messages)  # chat template off the loop
+            encoded = await asyncio.to_thread(runner.encode_with_prefix, req.messages)
+            prompt_ids = encoded.ids  # chat template off the loop
         except Exception as e:  # malformed messages / template errors are the client's fault
             logger.warning("encode failed: %s", e)
             body = {"error": {"message": f"invalid messages: {e}", "type": "invalid_request_error"}}
@@ -214,7 +223,9 @@ def create_app(
             body = {"error": {"message": msg, "type": "invalid_request_error", "code": "cache_budget_exceeded"}}
             return JSONResponse(body, status_code=400)
         sampling = SamplingParams(req.temperature, req.top_p, req.seed)
-        job = Job(prompt_ids, req.max_tokens, asyncio.get_running_loop(), asyncio.Queue(), sampling)
+        job = Job(
+            prompt_ids, req.max_tokens, asyncio.get_running_loop(), asyncio.Queue(), sampling, prefix_len=encoded.prefix_len
+        )
         detok = runner.detokenizer()
         rid, created, model = f"chatcmpl-{uuid.uuid4().hex}", int(time.time()), req.model or runner.model_id
         counts = {"prompt_tokens": 0, "completion_tokens": 0}
@@ -339,6 +350,13 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
+    return value
+
+
 def main() -> None:
     from .runner import DEFAULT_MODEL, MODES, Runner
     from .scheduler import DEFAULT_MAX_BATCH, DEFAULT_MAX_CACHE_TOKENS, DEFAULT_MAX_PREFILL_TOKENS
@@ -366,16 +384,24 @@ def main() -> None:
     )
     parser.add_argument(
         "--max-cache-tokens", type=_positive_int, default=DEFAULT_MAX_CACHE_TOKENS,
-        help="continuous: admit while (rows + 1) * longest (prompt + max_tokens) fits in this many cache tokens",
+        help="continuous: admit while (rows + 1) * longest (prompt + max_tokens) fits in this many cache tokens "
+        "(the prefix store, --prefix-cache-tokens, is outside this budget)",
+    )
+    parser.add_argument(
+        "--prefix-cache-tokens", type=_non_negative_int, default=DEFAULT_PREFIX_CACHE_TOKENS,
+        help="continuous: token budget of the shared system-prompt KV cache (~12 KiB/token for Qwen2.5-0.5B fp16); "
+        "0 disables. The serial scheduler ignores it",
     )
     args = parser.parse_args()
     if args.scheduler == "continuous" and args.mode != "kv":
         parser.error("--mode naive needs --scheduler serial (the continuous scheduler always uses the KV cache)")
+    if args.scheduler == "serial" and args.prefix_cache_tokens != DEFAULT_PREFIX_CACHE_TOKENS:
+        parser.error("--prefix-cache-tokens needs --scheduler continuous (the serial scheduler has no prefix cache)")
     # uvicorn configures only its own loggers; without this the per-request timing line is silently dropped.
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
     app = create_app(
         Runner(args.model, mode=args.mode), args.scheduler, args.max_batch, args.max_cache_tokens,
-        args.max_prefill_tokens, args.max_queue,
+        args.max_prefill_tokens, args.max_queue, args.prefix_cache_tokens,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

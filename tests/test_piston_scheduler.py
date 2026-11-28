@@ -18,6 +18,7 @@ pytest.importorskip("transformers")
 from dyno.load import load_prompts  # noqa: E402
 from piston.sampling import SamplingParams  # noqa: E402
 from piston.jobs import Job  # noqa: E402
+from piston.prefix_cache import DEFAULT_PREFIX_CACHE_TOKENS  # noqa: E402
 from test_piston_batch import first_diff, top2_margin  # noqa: E402
 from test_piston_runner import GOLDEN, NEAR_TIE, run_mode  # noqa: E402
 
@@ -53,14 +54,14 @@ class Sched:
 
     def __init__(
         self, runner, max_batch=DEFAULT_MAX_BATCH, max_cache_tokens=DEFAULT_MAX_CACHE_TOKENS,
-        max_prefill_tokens=DEFAULT_MAX_PREFILL_TOKENS,
+        max_prefill_tokens=DEFAULT_MAX_PREFILL_TOKENS, prefix_cache_tokens=DEFAULT_PREFIX_CACHE_TOKENS,
     ):
         from piston.scheduler import run_scheduler
 
         self.loop = asyncio.get_running_loop()
         self.jobs: queue.Queue = queue.Queue()
         self.thread = threading.Thread(
-            target=run_scheduler, args=(runner, self.jobs, max_batch, max_cache_tokens, max_prefill_tokens), name="gpu-worker", daemon=True
+            target=run_scheduler, args=(runner, self.jobs, max_batch, max_cache_tokens, max_prefill_tokens, prefix_cache_tokens), name="gpu-worker", daemon=True
         )
 
     async def __aenter__(self):
@@ -72,8 +73,8 @@ class Sched:
         await asyncio.to_thread(self.thread.join, JOIN_TIMEOUT)
         assert not self.thread.is_alive(), "scheduler thread did not exit after shutdown"
 
-    def submit(self, prompt_ids, max_tokens, sampling=None) -> Job:
-        job = Job(prompt_ids, max_tokens, self.loop, asyncio.Queue(), sampling or SamplingParams())
+    def submit(self, prompt_ids, max_tokens, sampling=None, prefix_len=0) -> Job:
+        job = Job(prompt_ids, max_tokens, self.loop, asyncio.Queue(), sampling or SamplingParams(), prefix_len=prefix_len)
         self.jobs.put(job)
         return job
 
@@ -602,9 +603,9 @@ def prefill_spy(monkeypatch):
     real = scheduler.prefill_batch
     sizes: list[int] = []
 
-    def spying(runner, ids, mask):
+    def spying(runner, ids, mask, past=None):
         sizes.append(ids.shape[0])
-        return real(runner, ids, mask)
+        return real(runner, ids, mask, past)
 
     monkeypatch.setattr(scheduler, "prefill_batch", spying)
     return sizes
@@ -649,7 +650,7 @@ def test_group_forward_error_retries_alone_and_only_the_bad_prompt_fails(runner,
     bad = runner.encode([{"role": "user", "content": "poison " * 7}])
     forwards = []
 
-    def failing(runner, ids, mask):
+    def failing(runner, ids, mask, past=None):
         forwards.append(tuple(ids.shape))
         if ids.shape[0] > 1 or ids.shape[1] == len(bad):  # the group forward, and the bad prompt on its own
             raise _Boom("bad prompt")
