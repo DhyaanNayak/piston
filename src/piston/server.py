@@ -1,7 +1,8 @@
 """OpenAI-compatible streaming endpoint over a Runner.
 
-One dedicated worker thread owns the GPU and runs jobs one at a time; the event loop only moves tokens to
-clients. Tokens cross threads through loop.call_soon_threadsafe into a per-request asyncio.Queue.
+One dedicated worker thread owns the GPU; the event loop only moves tokens to clients. The thread runs either the
+continuous batching scheduler (piston.scheduler, default) or the serial loop here, one job at a time (the M3
+reference). Tokens cross threads through loop.call_soon_threadsafe into a per-request asyncio.Queue.
 """
 from __future__ import annotations
 
@@ -15,7 +16,6 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, closing
-from dataclasses import dataclass, field
 from typing import Protocol
 
 import uvicorn
@@ -23,11 +23,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from .jobs import Job, post
 from .sampling import SEED_LIMIT, TEMPERATURE_MAX, TOP_P_MAX, SamplingParams
 from .sequence import Sequence
 
 DEFAULT_MAX_TOKENS = 256
 DISCONNECT_POLL_SECONDS = 0.25
+SCHEDULERS = ("continuous", "serial")
+SHUTDOWN_JOIN_SECONDS = 30.0  # lifespan waits this long for the GPU thread after the shutdown sentinel
 logger = logging.getLogger(__name__)
 
 
@@ -62,34 +65,14 @@ class ChatRequest(BaseModel):
     stream_options: StreamOptions | None = None
 
 
-@dataclass
-class Job:
-    prompt_ids: list[int]
-    max_tokens: int
-    loop: asyncio.AbstractEventLoop
-    # items: ("start", prompt_len) | ("token", id) | ("timing", (prefill_s, decode_step_s)) | ("done", finish_reason)
-    #        | ("error", exception)
-    out: asyncio.Queue
-    sampling: SamplingParams = field(default_factory=SamplingParams)
-    cancelled: threading.Event = field(default_factory=threading.Event)
-
-
-def _post(job: Job, event: tuple[str, object]) -> None:
-    """Hand an event to the request's event loop. A closed loop means the server is shutting down: cancel."""
-    try:
-        job.loop.call_soon_threadsafe(job.out.put_nowait, event)
-    except RuntimeError:  # "Event loop is closed": nobody is listening any more
-        job.cancelled.set()
-
-
 def _run_one(runner: EngineRunner, job: Job) -> None:
     seq = Sequence(job.prompt_ids, job.max_tokens, job.sampling, cancelled=job.cancelled)
-    _post(job, ("start", len(seq.prompt_ids)))
+    post(job, ("start", len(seq.prompt_ids)))
     with closing(runner.generate(seq)) as tokens:  # closing: a cancelled sequence frees its cache at once
         for token in tokens:
             if job.cancelled.is_set():
                 return
-            _post(job, ("token", token))
+            post(job, ("token", token))
     if seq.prefill_s is not None:
         mean_step = sum(seq.decode_step_s) / len(seq.decode_step_s) if seq.decode_step_s else None
         logger.info(
@@ -97,9 +80,9 @@ def _run_one(runner: EngineRunner, job: Job) -> None:
             len(seq.prompt_ids), len(seq.output_ids), seq.prefill_s * 1e3,
             "n/a" if mean_step is None else f"{mean_step * 1e3:.2f}",
         )
-        _post(job, ("timing", (seq.prefill_s, mean_step)))
+        post(job, ("timing", (seq.prefill_s, mean_step)))
     if not job.cancelled.is_set():
-        _post(job, ("done", seq.finish_reason))
+        post(job, ("done", seq.finish_reason))
 
 
 def _worker(runner: EngineRunner, jobs: queue.Queue) -> None:
@@ -111,7 +94,7 @@ def _worker(runner: EngineRunner, jobs: queue.Queue) -> None:
             _run_one(runner, job)
         except Exception as e:  # reported to the waiting request instead of leaving it hanging
             logger.exception("generation failed")
-            _post(job, ("error", e))
+            post(job, ("error", e))
 
 
 def _chunk(rid: str, created: int, model: str, choices: list[dict], usage: dict | None = None) -> str:
@@ -121,16 +104,39 @@ def _chunk(rid: str, created: int, model: str, choices: list[dict], usage: dict 
     return f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
 
 
-def create_app(runner: EngineRunner) -> FastAPI:
+def create_app(
+    runner: EngineRunner, scheduler: str = "continuous", max_batch: int | None = None, max_cache_tokens: int | None = None
+) -> FastAPI:
+    """scheduler "continuous" needs a real piston Runner (it drives the model directly); "serial" only needs
+    runner.generate. max_batch and max_cache_tokens are the continuous scheduler's admission limits; None means
+    piston.scheduler's defaults (resolved here so this module never imports torch for the serial path)."""
     jobs: queue.Queue = queue.Queue()
+    over_budget = None  # continuous only: (prompt_len, max_tokens) -> refusal message, or None if it fits
+    if scheduler == "continuous":
+        from . import scheduler as sched
+
+        max_batch = sched.DEFAULT_MAX_BATCH if max_batch is None else max_batch
+        max_cache_tokens = sched.DEFAULT_MAX_CACHE_TOKENS if max_cache_tokens is None else max_cache_tokens
+        if max_batch < 1 or max_cache_tokens < 1:
+            raise ValueError(f"max_batch and max_cache_tokens must be >= 1, got {max_batch} and {max_cache_tokens}")
+        target, args = sched.run_scheduler, (runner, jobs, max_batch, max_cache_tokens)
+
+        def over_budget(prompt_len: int, max_tokens: int) -> str | None:
+            return sched.over_budget_message(prompt_len, max_tokens, max_cache_tokens)
+    elif scheduler == "serial":
+        target, args = _worker, (runner, jobs)
+    else:
+        raise ValueError(f"scheduler must be one of {SCHEDULERS}, got {scheduler!r}")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        thread = threading.Thread(target=_worker, args=(runner, jobs), name="gpu-worker", daemon=True)
+        thread = threading.Thread(target=target, args=args, name="gpu-worker", daemon=True)
         thread.start()
         yield
         jobs.put(None)
-        thread.join()
+        thread.join(timeout=SHUTDOWN_JOIN_SECONDS)
+        if thread.is_alive():
+            logger.error("GPU thread still running %.0f s after shutdown; exiting without it", SHUTDOWN_JOIN_SECONDS)
 
     app = FastAPI(lifespan=lifespan)
 
@@ -185,6 +191,9 @@ def create_app(runner: EngineRunner) -> FastAPI:
                 f"context length of {runner.max_context}"
             )
             body = {"error": {"message": msg, "type": "invalid_request_error", "code": "context_length_exceeded"}}
+            return JSONResponse(body, status_code=400)
+        if over_budget is not None and (msg := over_budget(len(prompt_ids), req.max_tokens)) is not None:
+            body = {"error": {"message": msg, "type": "invalid_request_error", "code": "cache_budget_exceeded"}}
             return JSONResponse(body, status_code=400)
         sampling = SamplingParams(req.temperature, req.top_p, req.seed)
         job = Job(prompt_ids, req.max_tokens, asyncio.get_running_loop(), asyncio.Queue(), sampling)
@@ -272,18 +281,41 @@ def create_app(runner: EngineRunner) -> FastAPI:
     return app
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
+
+
 def main() -> None:
     from .runner import DEFAULT_MODEL, MODES, Runner
+    from .scheduler import DEFAULT_MAX_BATCH, DEFAULT_MAX_CACHE_TOKENS
 
     parser = argparse.ArgumentParser(prog="piston", description="OpenAI-compatible streaming server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--mode", choices=MODES, default="kv", help="kv: KV-cache decoding; naive: re-run the full sequence")
+    parser.add_argument(
+        "--mode", choices=MODES, default="kv",
+        help="serial scheduler only. kv: KV-cache decoding; naive: re-run the full sequence",
+    )
+    parser.add_argument(
+        "--scheduler", choices=SCHEDULERS, default="continuous",
+        help="continuous: batch concurrent requests, joining and leaving between steps; serial: one at a time",
+    )
+    parser.add_argument("--max-batch", type=_positive_int, default=DEFAULT_MAX_BATCH, help="continuous: most rows per step")
+    parser.add_argument(
+        "--max-cache-tokens", type=_positive_int, default=DEFAULT_MAX_CACHE_TOKENS,
+        help="continuous: admit while (rows + 1) * longest (prompt + max_tokens) fits in this many cache tokens",
+    )
     args = parser.parse_args()
+    if args.scheduler == "continuous" and args.mode != "kv":
+        parser.error("--mode naive needs --scheduler serial (the continuous scheduler always uses the KV cache)")
     # uvicorn configures only its own loggers; without this the per-request timing line is silently dropped.
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
-    uvicorn.run(create_app(Runner(args.model, mode=args.mode)), host=args.host, port=args.port)
+    app = create_app(Runner(args.model, mode=args.mode), args.scheduler, args.max_batch, args.max_cache_tokens)
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

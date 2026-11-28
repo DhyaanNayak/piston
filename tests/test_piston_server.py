@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 import torch  # noqa: E402
 from piston.sampling import sample  # noqa: E402
 from piston.sequence import Sequence  # noqa: E402
-from piston.server import Job, _post, _worker, create_app  # noqa: E402
+from piston.jobs import Job, post  # noqa: E402
+from piston.server import _worker, create_app  # noqa: E402
 
 
 class FakeDetok:
@@ -99,7 +100,7 @@ def sse_events(text: str) -> list[str]:
 
 def test_stream_framing_and_usage():
     runner = FakeRunner()
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         r = client.post("/v1/chat/completions", json={**BODY, "stream": True, "temperature": 0.7, "top_p": 0.9})
     assert r.headers["content-type"].startswith("text/event-stream")
     events = sse_events(r.text)
@@ -115,7 +116,7 @@ def test_stream_framing_and_usage():
 
 
 def test_non_stream_response():
-    with TestClient(create_app(FakeRunner(n_tokens=5, finish="length"))) as client:
+    with TestClient(create_app(FakeRunner(n_tokens=5, finish="length"), scheduler="serial")) as client:
         r = client.post("/v1/chat/completions", json={**BODY, "max_tokens": 2})
     body = r.json()
     assert body["object"] == "chat.completion"
@@ -125,13 +126,13 @@ def test_non_stream_response():
 
 
 def test_models():
-    with TestClient(create_app(FakeRunner())) as client:
+    with TestClient(create_app(FakeRunner(), scheduler="serial")) as client:
         assert client.get("/v1/models").json()["data"][0]["id"] == "fake"
 
 
 def test_requests_are_serialised():
     runner = FakeRunner()
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         results = []
         threads = [
             threading.Thread(target=lambda: results.append(client.post("/v1/chat/completions", json=BODY).status_code))
@@ -144,7 +145,7 @@ def test_requests_are_serialised():
 
 
 def test_stream_error_mid_generate_is_reported_in_band():
-    with TestClient(create_app(FakeRunner(fail_at=1))) as client:
+    with TestClient(create_app(FakeRunner(fail_at=1), scheduler="serial")) as client:
         r = client.post("/v1/chat/completions", json={**BODY, "stream": True})
     assert r.status_code == 200
     events = sse_events(r.text)
@@ -154,7 +155,7 @@ def test_stream_error_mid_generate_is_reported_in_band():
 
 
 def test_non_stream_error_is_http_500():
-    with TestClient(create_app(FakeRunner(fail_at=1))) as client:
+    with TestClient(create_app(FakeRunner(fail_at=1), scheduler="serial")) as client:
         r = client.post("/v1/chat/completions", json=BODY)
         assert r.status_code == 500
         assert r.json()["error"] == {"message": "boom", "type": "server_error"}
@@ -164,7 +165,7 @@ def test_non_stream_error_is_http_500():
 
 def test_worker_survives_failed_job():
     runner = FakeRunner(fail_at=0)
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         assert client.post("/v1/chat/completions", json=BODY).status_code == 500
         runner.fail_at = None
         assert client.post("/v1/chat/completions", json=BODY).status_code == 200
@@ -172,7 +173,7 @@ def test_worker_survives_failed_job():
 
 def test_stream_disconnect_cancels_and_next_job_runs():
     runner = FakeRunner(n_tokens=1000, slow=0.01)
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         with client.stream("POST", "/v1/chat/completions", json={**BODY, "stream": True, "max_tokens": 1000}) as r:
             next(r.iter_lines())  # role chunk, then drop the connection
         assert runner.finished.wait(10), "worker kept generating after the client left"
@@ -183,7 +184,7 @@ def test_stream_disconnect_cancels_and_next_job_runs():
 
 def test_non_stream_disconnect_cancels_job():
     runner = FakeRunner(n_tokens=1000, slow=0.01)
-    app = create_app(runner)
+    app = create_app(runner, scheduler="serial")
     body = json.dumps({**BODY, "max_tokens": 1000}).encode()
 
     async def drive() -> None:
@@ -242,7 +243,7 @@ def test_empty_detok_text_yields_no_content_chunk():
 
     runner = FakeRunner()
     runner.detokenizer = EmptyDetok
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         r = client.post("/v1/chat/completions", json={**BODY, "stream": True})
     chunks = [json.loads(e) for e in sse_events(r.text)[:-1]]
     content = [c["choices"][0]["delta"]["content"] for c in chunks[1:-2]]
@@ -255,7 +256,7 @@ def test_worker_survives_closed_loop_post():
     loop = asyncio.new_event_loop()
     dead = Job([], 8, loop, asyncio.Queue())
     loop.close()
-    _post(dead, ("token", 1))  # must not raise
+    post(dead, ("token", 1))  # must not raise
     assert dead.cancelled.is_set()
 
     runner = FakeRunner()
@@ -285,7 +286,7 @@ def _text(client, **extra):
 
 
 def test_seeded_sampling_is_repeatable_through_server():
-    with TestClient(create_app(SamplingFakeRunner())) as client:
+    with TestClient(create_app(SamplingFakeRunner(), scheduler="serial")) as client:
         sampled = {"temperature": 1.5, "top_p": 0.95}
         a, b = _text(client, seed=42, **sampled), _text(client, seed=42, **sampled)
         assert a == b
@@ -300,7 +301,7 @@ def test_seeded_sampling_is_repeatable_through_server():
 )
 def test_invalid_sampling_fields_are_422(extra):
     runner = FakeRunner()
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         assert client.post("/v1/chat/completions", json={**BODY, **extra}).status_code == 422
         assert runner.thread_names == []  # never queued
         assert client.post("/v1/chat/completions", json={**BODY, "temperature": 2, "top_p": 1}).status_code == 200
@@ -309,7 +310,7 @@ def test_invalid_sampling_fields_are_422(extra):
 def test_over_context_is_400_before_queueing():
     runner = FakeRunner()
     runner.max_context = 1000
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         for stream in (False, True):
             r = client.post("/v1/chat/completions", json={**BODY, "max_tokens": 997, "stream": stream})  # 4 + 997 > 1000
             assert r.status_code == 400
@@ -322,7 +323,7 @@ def test_over_context_is_400_before_queueing():
 def test_encode_error_is_400_invalid_request():
     runner = FakeRunner()
     runner.encode_error = ValueError("bad template")
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         for stream in (False, True):
             r = client.post("/v1/chat/completions", json={**BODY, "stream": stream})
             assert r.status_code == 400
@@ -334,7 +335,7 @@ def test_encode_error_is_400_invalid_request():
 
 def test_usage_carries_timings_and_logs(caplog):
     caplog.set_level("INFO", logger="piston.server")
-    with TestClient(create_app(FakeRunner(timed=True))) as client:
+    with TestClient(create_app(FakeRunner(timed=True), scheduler="serial")) as client:
         usage = client.post("/v1/chat/completions", json=BODY).json()["usage"]
         assert usage["piston_prefill_ms"] == pytest.approx(500)
         assert usage["piston_decode_ms_mean"] == pytest.approx(20)
@@ -349,7 +350,7 @@ def test_usage_carries_timings_and_logs(caplog):
 
 def test_stream_error_then_next_request_works():
     runner = FakeRunner(fail_at=1)
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         r = client.post("/v1/chat/completions", json={**BODY, "stream": True})
         assert "boom" in sse_events(r.text)[-2]
         runner.fail_at = None
@@ -359,7 +360,7 @@ def test_stream_error_then_next_request_works():
 
 def test_disconnect_closes_generator():
     runner = FakeRunner(n_tokens=1000, slow=0.01)
-    with TestClient(create_app(runner)) as client:
+    with TestClient(create_app(runner, scheduler="serial")) as client:
         with client.stream("POST", "/v1/chat/completions", json={**BODY, "stream": True, "max_tokens": 900}) as r:
             next(r.iter_lines())
         assert runner.finished.wait(10)

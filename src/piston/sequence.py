@@ -29,3 +29,5 @@ class Sequence:
     cache: DynamicCache | None = None  # the KV cache while generating (set and cleared by the runner)
     prefill_s: float | None = None  # first pass over the prompt, incl. choosing the first token
     decode_step_s: list[float] = field(default_factory=list)  # one entry per later token
+    # Continuous scheduler only: rows in the batch at each decode step, parallel to decode_step_s.
+    batch_sizes: list[int] = field(default_factory=list)
