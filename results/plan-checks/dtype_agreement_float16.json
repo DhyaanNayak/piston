@@ -1,0 +1,77 @@
+{
+ "dtype": "float16",
+ "prompts": 20,
+ "max_tokens": 128,
+ "reference": "naive loop",
+ "paths": {
+  "naive loop": {
+   "diverging_prompts": 0,
+   "first_difference_position": {}
+  },
+  "kv cache": {
+   "diverging_prompts": 4,
+   "first_difference_position": {
+    "p09": 109,
+    "p12": 74,
+    "p18": 60,
+    "p19": 115
+   }
+  },
+  "hf generate (use_cache=True)": {
+   "diverging_prompts": 4,
+   "first_difference_position": {
+    "p09": 109,
+    "p12": 74,
+    "p18": 60,
+    "p19": 115
+   }
+  },
+  "static batch 4": {
+   "diverging_prompts": 7,
+   "first_difference_position": {
+    "p01": 82,
+    "p03": 117,
+    "p08": 107,
+    "p09": 109,
+    "p12": 74,
+    "p18": 60,
+    "p19": 85
+   }
+  },
+  "static batch 16": {
+   "diverging_prompts": 6,
+   "first_difference_position": {
+    "p01": 82,
+    "p02": 35,
+    "p09": 109,
+    "p12": 74,
+    "p18": 60,
+    "p19": 85
+   }
+  },
+  "slot engine, no graphs": {
+   "diverging_prompts": 7,
+   "first_difference_position": {
+    "p01": 82,
+    "p02": 35,
+    "p09": 109,
+    "p14": 46,
+    "p16": 119,
+    "p18": 49,
+    "p19": 85
+   }
+  },
+  "slot engine, cuda graphs": {
+   "diverging_prompts": 7,
+   "first_difference_position": {
+    "p01": 82,
+    "p02": 35,
+    "p09": 109,
+    "p14": 46,
+    "p16": 119,
+    "p18": 49,
+    "p19": 85
+   }
+  }
+ }
+}

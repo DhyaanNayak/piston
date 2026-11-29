@@ -22,9 +22,10 @@ because a different matmul shape changes the last bit and flips the argmax where
 Any comparison with `generate` passes `do_sample=False, repetition_penalty=1.0`: Qwen's `generation_config` turns on
 sampling and a 1.1 repetition penalty.
 
-What the policy does not prove: from M6 on, the strict check compares the engine with itself, so agreement with
-Hugging Face rests on the golden-file check alone (13 of 20 prompts identical, 7 near-ties). The plan's "re-run in
-fp32 to separate a tie from a logic bug" was not done; the margin rule stands in for it.
+The fp32 check: from M6 on, the strict check compares the engine with itself, and in fp16 the golden file matches
+on 13 of 20 prompts with 7 near-ties. `scripts/dtype_agreement.py` settles what those near-ties are: in fp32 every
+path, including the hand-written forward and its graph replay, is token-identical to the naive loop and to Hugging
+Face on all 20 prompts (`docs/findings/plan-checks.md`). Re-run it after any change to a forward pass or a cache.
 
 ## Benchmark protocol
 

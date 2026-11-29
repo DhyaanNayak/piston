@@ -1,0 +1,36 @@
+{
+ "dtype": "float32",
+ "prompts": 20,
+ "max_tokens": 128,
+ "reference": "naive loop",
+ "paths": {
+  "naive loop": {
+   "diverging_prompts": 0,
+   "first_difference_position": {}
+  },
+  "kv cache": {
+   "diverging_prompts": 0,
+   "first_difference_position": {}
+  },
+  "hf generate (use_cache=True)": {
+   "diverging_prompts": 0,
+   "first_difference_position": {}
+  },
+  "static batch 4": {
+   "diverging_prompts": 0,
+   "first_difference_position": {}
+  },
+  "static batch 16": {
+   "diverging_prompts": 0,
+   "first_difference_position": {}
+  },
+  "slot engine, no graphs": {
+   "diverging_prompts": 0,
+   "first_difference_position": {}
+  },
+  "slot engine, cuda graphs": {
+   "diverging_prompts": 0,
+   "first_difference_position": {}
+  }
+ }
+}

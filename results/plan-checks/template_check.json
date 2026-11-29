@@ -1,0 +1,191 @@
+{
+ "template": {
+  "prompts": 20,
+  "same_prompt_token_count": 20,
+  "identical_replies": 15,
+  "median_shared_leading_words": 101.0,
+  "min_shared_leading_words": 14,
+  "rows": [
+   {
+    "id": "p01",
+    "piston_prompt_tokens": 40,
+    "ollama_prompt_tokens": 40,
+    "identical_reply": true,
+    "shared_leading_words": 105,
+    "piston_words": 105,
+    "ollama_words": 105
+   },
+   {
+    "id": "p02",
+    "piston_prompt_tokens": 52,
+    "ollama_prompt_tokens": 52,
+    "identical_reply": false,
+    "shared_leading_words": 14,
+    "piston_words": 108,
+    "ollama_words": 105
+   },
+   {
+    "id": "p03",
+    "piston_prompt_tokens": 48,
+    "ollama_prompt_tokens": 48,
+    "identical_reply": false,
+    "shared_leading_words": 33,
+    "piston_words": 84,
+    "ollama_words": 83
+   },
+   {
+    "id": "p04",
+    "piston_prompt_tokens": 48,
+    "ollama_prompt_tokens": 48,
+    "identical_reply": true,
+    "shared_leading_words": 95,
+    "piston_words": 95,
+    "ollama_words": 95
+   },
+   {
+    "id": "p05",
+    "piston_prompt_tokens": 49,
+    "ollama_prompt_tokens": 49,
+    "identical_reply": true,
+    "shared_leading_words": 102,
+    "piston_words": 102,
+    "ollama_words": 102
+   },
+   {
+    "id": "p06",
+    "piston_prompt_tokens": 51,
+    "ollama_prompt_tokens": 51,
+    "identical_reply": true,
+    "shared_leading_words": 115,
+    "piston_words": 115,
+    "ollama_words": 115
+   },
+   {
+    "id": "p07",
+    "piston_prompt_tokens": 47,
+    "ollama_prompt_tokens": 47,
+    "identical_reply": true,
+    "shared_leading_words": 103,
+    "piston_words": 103,
+    "ollama_words": 103
+   },
+   {
+    "id": "p08",
+    "piston_prompt_tokens": 55,
+    "ollama_prompt_tokens": 55,
+    "identical_reply": false,
+    "shared_leading_words": 85,
+    "piston_words": 99,
+    "ollama_words": 100
+   },
+   {
+    "id": "p09",
+    "piston_prompt_tokens": 43,
+    "ollama_prompt_tokens": 43,
+    "identical_reply": false,
+    "shared_leading_words": 90,
+    "piston_words": 108,
+    "ollama_words": 105
+   },
+   {
+    "id": "p10",
+    "piston_prompt_tokens": 54,
+    "ollama_prompt_tokens": 54,
+    "identical_reply": true,
+    "shared_leading_words": 99,
+    "piston_words": 99,
+    "ollama_words": 99
+   },
+   {
+    "id": "p11",
+    "piston_prompt_tokens": 44,
+    "ollama_prompt_tokens": 44,
+    "identical_reply": true,
+    "shared_leading_words": 108,
+    "piston_words": 108,
+    "ollama_words": 108
+   },
+   {
+    "id": "p12",
+    "piston_prompt_tokens": 53,
+    "ollama_prompt_tokens": 53,
+    "identical_reply": true,
+    "shared_leading_words": 96,
+    "piston_words": 96,
+    "ollama_words": 96
+   },
+   {
+    "id": "p13",
+    "piston_prompt_tokens": 41,
+    "ollama_prompt_tokens": 41,
+    "identical_reply": true,
+    "shared_leading_words": 93,
+    "piston_words": 93,
+    "ollama_words": 93
+   },
+   {
+    "id": "p14",
+    "piston_prompt_tokens": 52,
+    "ollama_prompt_tokens": 52,
+    "identical_reply": true,
+    "shared_leading_words": 106,
+    "piston_words": 106,
+    "ollama_words": 106
+   },
+   {
+    "id": "p15",
+    "piston_prompt_tokens": 46,
+    "ollama_prompt_tokens": 46,
+    "identical_reply": true,
+    "shared_leading_words": 110,
+    "piston_words": 110,
+    "ollama_words": 110
+   },
+   {
+    "id": "p16",
+    "piston_prompt_tokens": 51,
+    "ollama_prompt_tokens": 51,
+    "identical_reply": true,
+    "shared_leading_words": 100,
+    "piston_words": 100,
+    "ollama_words": 100
+   },
+   {
+    "id": "p17",
+    "piston_prompt_tokens": 41,
+    "ollama_prompt_tokens": 41,
+    "identical_reply": true,
+    "shared_leading_words": 111,
+    "piston_words": 111,
+    "ollama_words": 111
+   },
+   {
+    "id": "p18",
+    "piston_prompt_tokens": 54,
+    "ollama_prompt_tokens": 54,
+    "identical_reply": false,
+    "shared_leading_words": 40,
+    "piston_words": 108,
+    "ollama_words": 109
+   },
+   {
+    "id": "p19",
+    "piston_prompt_tokens": 46,
+    "ollama_prompt_tokens": 46,
+    "identical_reply": true,
+    "shared_leading_words": 107,
+    "piston_words": 107,
+    "ollama_words": 107
+   },
+   {
+    "id": "p20",
+    "piston_prompt_tokens": 53,
+    "ollama_prompt_tokens": 53,
+    "identical_reply": true,
+    "shared_leading_words": 111,
+    "piston_words": 111,
+    "ollama_words": 111
+   }
+  ]
+ }
+}

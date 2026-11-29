@@ -1,0 +1,11 @@
+{
+ "harness_cross_check": {
+  "dyno_stream_tok_s": {
+   "mean": 127.47212610705533,
+   "p50": 126.92815601382141
+  },
+  "ollama_eval_tok_s": 129.49513791282772,
+  "dyno_git_commit": "8fd947e22973d512102b723f18c97435b6d333c0",
+  "dyno_git_dirty": false
+ }
+}

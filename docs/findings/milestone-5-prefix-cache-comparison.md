@@ -116,6 +116,9 @@ and "all requests hit the limit" is a check you can script.
 
 ### D. Cache on vs off: median worse, tail better
 
+*Added 2026-11-29:* a control separating the cache from batched prefill shows the throughput gain needs both
+(cache alone +4 to 5%, batching alone +1%). See `docs/findings/plan-checks.md`, section 5.
+
 **Expected (perf reviewer).** c16 TTFT p50 on about 120 to 200 ms vs off 450 to 550 ms; c1 on 40 to 50 vs off 45 to
 55 ms.
 **Happened.** c1: 40 vs 47 ms (held). c16 off p50 was 130 ms, not 450 to 550 (wrong); p90 766 ms (the tail matched).

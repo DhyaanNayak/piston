@@ -73,8 +73,12 @@ at concurrency 16 was 494 ms. Prefilling newcomers as one batch cut that to 86 m
 
 The keys and values of a shared system prompt are stored once and copied into each request. On the shared-prefix
 workload that gave +24% throughput at concurrency 16 and +30% at 32. The median TTFT got *worse* (205 ms against 134
-at concurrency 32) while the tail got far better (p90 257 ms against 1535). One caveat: the gain is measured with
-batched prefill in the same build, and the two effects were not separated.
+at concurrency 32) while the tail got far better (p90 257 ms against 1535).
+
+A control run later showed where that gain comes from. The cache with newcomers still admitted one per step gives
++4 to 5%; batching full-length prefills without the cache gives +1%; the two together give +20 to 34%. In a
+launch-bound engine a forward pass costs about the same for 36 tokens as for 1,073, so shorter prefills save
+little. The cache pays off because it makes prefills small enough to run many in one pass.
 
 ![prefix cache on and off](results/plots/m5/prefix_on_off.png)
 
@@ -160,6 +164,13 @@ not measured.
 3. Chunked prefill, so a long prompt does not stall running streams.
 4. A paged cache instead of fixed slots, which removes the 2048-token request limit.
 5. An open-loop load generator in dyno, so latency under load is measured as a real service sees it.
+
+## Checks on the result
+
+Run after Milestone 6 ([docs/findings/plan-checks.md](docs/findings/plan-checks.md)): in fp32 all seven decode paths,
+including the hand-written forward and its graph replay, produce the same tokens as the naive loop and Hugging Face
+on all 20 prompts, so the fp16 differences are rounding. Prompt token counts match Ollama on 20 of 20 prompts. A
+1,500-token prompt arriving mid-stream stalls the running streams for about 70 ms, one prefill.
 
 Full detail, including every wrong hypothesis and tooling mistake, is in [docs/findings/](docs/findings/); every
 number with its command is in [docs/measurements.md](docs/measurements.md).
