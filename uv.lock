@@ -1144,7 +1144,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "matplotlib", marker = "extra == 'plot'", specifier = ">=3.11.2" },
     { name = "torch", marker = "extra == 'engine'", specifier = ">=2.11.0", index = "https://download.pytorch.org/whl/cu128" },
-    { name = "transformers", marker = "extra == 'engine'", specifier = ">=4.50" },
+    { name = "transformers", marker = "extra == 'engine'", specifier = ">=5.24" },
     { name = "uvicorn", marker = "extra == 'engine'", specifier = ">=0.30" },
 ]
 provides-extras = ["plot", "engine"]

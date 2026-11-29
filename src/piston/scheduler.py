@@ -331,8 +331,10 @@ def _admit(
                 waiting.popleft()
                 continue
             if (refusal := over_budget_message(len(job.prompt_ids), job.max_tokens, max_cache_tokens)) is not None:
-                waiting.popleft()  # the server refuses these with a 400 first; this is the backstop
+                # the server refuses these with a 400 first; this is the backstop. Post before the pop: if posting
+                # raises, the job is not lost
                 post(job, ("error", RuntimeError(refusal)))
+                waiting.popleft()
                 continue
             rows = rows_now + len(selected)
             if rows >= max_batch or (rows + 1) * max(longest, need) > max_cache_tokens:

@@ -32,7 +32,7 @@ import torch
 from .batch import NONFINITE_MESSAGE
 from .jobs import Job, post
 from .model import FastModel
-from .prefix_cache import PrefixEntry, PrefixStore, eligible_prefix, group_by_entry
+from .prefix_cache import PrefixStore, eligible_prefix, group_by_entry
 from .scheduler import (
     CRASH_MESSAGE, SHUTDOWN_MESSAGE, _emit, _fail_job, _fail_row, _intake, _prefill_length, _Row,
 )
