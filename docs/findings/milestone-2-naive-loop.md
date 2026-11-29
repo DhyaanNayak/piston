@@ -1,7 +1,7 @@
 # Milestone 2 findings: the naive generation loop behind a streaming endpoint
 
 Date: 2026-11-27. Model: `Qwen/Qwen2.5-0.5B-Instruct`, float16, transformers 5.24.1, sdpa attention, RTX 5060 Laptop
-(8 GB), WSL2. Code: commit f7386ed. Numbers: `docs/measurements.md`, raw JSON in `results/piston-m2/`, plot
+(8 GB), WSL2. Code: commit c6a76af. Numbers: `docs/measurements.md`, raw JSON in `results/piston-m2/`, plot
 `results/plots/rate_vs_position.png`.
 
 Each finding says what was expected, what happened, the cause, the fix, and the concept behind it. Findings 1 to 3
@@ -122,7 +122,7 @@ Milestone 3 (see Implications).
 ## 5. Queueing: throughput flat, time to first token linear
 
 One worker, one request at a time, so extra clients just wait. Final results, mean of 3 runs, server restarted
-before every run, commit f7386ed, `git_dirty` false:
+before every run, commit c6a76af, `git_dirty` false:
 
 | Concurrency | piston tok/s (runs, spread) | Ollama tok/s | Ratio | piston TTFT p50 per run | piston e2e p50 |
 |---|---|---|---|---|---|

@@ -2,7 +2,7 @@
 
 Date: 2026-11-28 (one session, 11:13 to 14:02; baseline rerun and audit corrections 15:42 to 16:14, see
 "Addendum"). Model: `Qwen/Qwen2.5-0.5B-Instruct`, float16 in every engine. RTX 5060
-Laptop (8 GB), WSL2. Engine code: commit f55bd1c. Numbers: `docs/measurements.md`; raw JSON in `results/m5/<stage>/`
+Laptop (8 GB), WSL2. Engine code: commit 27df557. Numbers: `docs/measurements.md`; raw JSON in `results/m5/<stage>/`
 and `results/m5/profile_decode_step.json`; charts from `scripts/plot_m5.py` in `results/plots/m5/`, plus dyno's own
 plots in `results/plots/m5/{standard,shared_prefix}/`.
 
@@ -11,9 +11,9 @@ Each finding says what was expected, what happened, the cause, the fix, and the 
 
 ## Setup
 
-- **Engines.** piston M2 naive (28d4c10), M3 KV cache (43f33cd), M4 batching (8d61423), M5 prefix cache (f55bd1c,
+- **Engines.** piston M2 naive (67fdab1), M3 KV cache (d755783), M4 batching (7b31442), M5 prefix cache (27df557,
   `--prefix-cache-tokens` default 16384, 0 = off). Old piston commits ran from detached worktrees via `PISTON_SRC`;
-  dyno's `git_commit` field is f55bd1c for all runs, the engine commit is in the engine label.
+  dyno's `git_commit` field is 27df557 for all runs, the engine commit is in the engine label.
   llama.cpp b12823 (official CUDA 12.8 build): `llama-server -ngl 99 -np 32 -c 65536 --cache-ram 0`.
   vLLM 0.34.0 (torch 2.14 cu130, FLASH_ATTN on sm_120): `vllm serve --dtype float16 --gpu-memory-utilization 0.35
   --max-model-len 4096` (prefix caching, chunked prefill and CUDA graphs are on by default).
@@ -238,7 +238,7 @@ inflation. Strength: consistent with these numbers, not re-run with the old scri
 | M4: the 1760-token c32 group forward may not be launch-bound | Decode step 33.0 ms at c32 vs 24.9 at c1 (m5-std logs): mostly still launch-bound; c32 p50 TTFT 168 ms. |
 | Perf reviewer (this run): c16 off p50 450 to 550 ms | **Wrong:** 130 ms (closed-loop desync, finding D). p90 766 ms matched the idea. c1 on 40 to 50 vs off 45 to 55: held (40 vs 47). |
 | M1: check whether plain llama-server shows Ollama's level-order effect | No: restarts every run; the c4 spread has a cold-start cause (finding E). |
-| M1: warm-up reusing measured prompts will favour prefix-caching engines | Fixed by `dyno --warmup-prompts` (3e22de6); priming requests also use warm-up prompts. |
+| M1: warm-up reusing measured prompts will favour prefix-caching engines | Fixed by `dyno --warmup-prompts` (df0b2a5); priming requests also use warm-up prompts. |
 | M2/M3: 26.7 vs 38 ms step never reconciled | Probably profiler inflation (finding G). |
 
 ## Tooling notes
@@ -290,8 +290,8 @@ conflict: the M1 Ollama baseline of 27 Nov (684 / 912 tok/s at c16 / c32) was fa
 numbers (439 / 495), although Ollama runs llama.cpp underneath. That put "piston beats llama.cpp at c32" in doubt.
 
 **Rerun.** llama.cpp, Ollama 0.40.18 and piston M5, standard workload, interleaved per round (round = all four
-levels of each engine in turn), 3 rounds, every engine fully restarted before every run, commit 3399b55 (engine code
-as f55bd1c), `git_dirty` false, 0 errors, 128 tokens per request. Ollama was started as
+levels of each engine in turn), 3 rounds, every engine fully restarted before every run, commit be20f1e (engine code
+as 27df557), `git_dirty` false, 0 errors, 128 tokens per request. Ollama was started as
 `OLLAMA_NUM_PARALLEL=32 ollama serve` and killed after each run (stricter than M1's `ollama stop` per level). Raw
 JSON: `results/m5-baseline-rerun/`. tok/s, mean of 3 (spread), TTFT p50 / p90 in ms:
 

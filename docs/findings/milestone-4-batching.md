@@ -1,7 +1,7 @@
 # Milestone 4 findings: static and continuous batching
 
 Date: 2026-11-28. Model: `Qwen/Qwen2.5-0.5B-Instruct`, float16, transformers 5.24.1, torch 2.11.0+cu128, RTX 5060
-Laptop (8 GB), WSL2. Code: commit 2531cb1 (engine). Comparison: M3 at 43f33cd benchmarked in the same session. Numbers:
+Laptop (8 GB), WSL2. Code: commit cd82813 (engine). Comparison: M3 at d755783 benchmarked in the same session. Numbers:
 `docs/measurements.md`; raw JSON in `results/piston-m4/` and `results/piston-m3-session/`; plots in
 `results/plots/m3-vs-m4/`.
 
@@ -49,7 +49,7 @@ code review, D to F from writing tests, G to I from the benchmark.
 | D | NaN logits into `torch.multinomial` poison the whole CUDA context | Writing the per-row failure test | Fixed: screen non-finite rows before sampling |
 | E | A seed does not reproduce across batch layouts in fp16 | Seeded-sampling test failed at token 18 | Documented; test runs in fp32 |
 | F | Two test mistakes: a memory check broken by a one-off 9.1 MiB allocation, and a test that missed its own mutation | Running tests alone; mutation check | Fixed |
-| G | Prefilling newcomers stalls running streams: worst gap 663 ms at c16 | Gaps computed from dyno chunk times | Fixed in 56bcba7 by batched admission: c16 worst gap 494 to 86 ms, throughput +30% (same session). c32 not measured |
+| G | Prefilling newcomers stalls running streams: worst gap 663 ms at c16 | Gaps computed from dyno chunk times | Fixed in b70bb2d by batched admission: c16 worst gap 494 to 86 ms, throughput +30% (same session). c32 not measured |
 | H | c1 is 5% slower than M3 (30.3 against 32.0 tok/s) | Benchmark | Within noise; forward pass ruled out by A/B; rest unexplained |
 | I | The machine stayed in its slow phase all session | M3's same-session numbers below its earlier baseline | Only same-session comparisons used |
 | J | Review of the G fix: 3 MAJOR (burst passed the queue cap, disconnect lagged until GC, lost terminal event), a 2 MB cache leak, a per-token GPU sync | Review, a memory test, perf review | Fixed before commit; one test still weak |
@@ -68,7 +68,7 @@ code review, D to F from writing tests, G to I from the benchmark.
    batches are token-identical to HF batched `generate` on the same padded batch. But against the golden file
    (batch 1), and for continuous batches, several near-ties flip (see Correctness). Every flip had a margin of
    0.0156 or less.
-4. **"Move `Sequence` to `piston/sequence.py`."** Done before M4 (683d755).
+4. **"Move `Sequence` to `piston/sequence.py`."** Done before M4 (9f8d90d).
 5. **"KV memory is not the limit at this scale."** Held. At c16 the padded cache is about 16 x 183 tokens, about
    34 MiB. The 65,536-token budget never bound.
 6. **"Measure against M3, one level per run, server restarted."** Done, with M3 re-run in the same session because
@@ -76,7 +76,7 @@ code review, D to F from writing tests, G to I from the benchmark.
 
 ## Benchmark: M3 vs M4, same session
 
-Mean of 3 runs per level, server restarted before every run, M4 at 2531cb1 then M3 at 43f33cd, both `git_dirty`
+Mean of 3 runs per level, server restarted before every run, M4 at cd82813 then M3 at d755783, both `git_dirty`
 false, 0 errors. 40 requests at c1 and c4, 64 at c16, `max_tokens` 128; every reply hit 128.
 
 | c | M3 tok/s mean (runs) | M4 tok/s mean (runs) | M4 / M3 | M4 spread | M4 per-stream p50 | M4 TTFT p50 s | M3 TTFT p50 s | M4 e2e p50 s |
@@ -98,7 +98,7 @@ false, 0 errors. 40 requests at c1 and c4, 64 at c16, `max_tokens` 128; every re
 
 ## Static batching
 
-`uv run --extra engine python scripts/static_batch_bench.py`, 3 runs at 2531cb1 (committed tree), the same session
+`uv run --extra engine python scripts/static_batch_bench.py`, 3 runs at cd82813 (committed tree), the same session
 as the benchmark, warm-up batch discarded, 128 tokens per row.
 
 | B | total tok/s (runs) | mean | per-row tok/s | step median ms |
@@ -136,7 +136,7 @@ Policy (`docs/benchmarking.md`): two checks.
 Which near-ties flip depends on the batch layout: padding width and row count change the shape of every matmul, so
 the rounding differs. p09 at 109 and p12 at 74 are M2 finding 2's divergences again.
 
-Tests: full suite at 2531cb1, 128 passed in 676.27 s.
+Tests: full suite at cd82813, 128 passed in 676.27 s.
 
 ## A. One request could get "done" and then "error" (reviewers, MAJOR)
 
@@ -242,7 +242,7 @@ measured. The same queue explains TTFT p50 of 0.33 to 0.37 s at c16.
 The in-engine `decode_step_s` did not include this stall, so per-token latency from the server log understated it.
 dyno's chunk times are the right measure.
 
-**Fix (56bcba7, 2026-11-28).** The second option. The continuous scheduler now prefills all admissible newcomers of
+**Fix (b70bb2d, 2026-11-28).** The second option. The continuous scheduler now prefills all admissible newcomers of
 a turn in one left-padded forward, capped by `--max-prefill-tokens` (default 2048 padded tokens, counted as rows x
 longest prompt). If the group forward fails, each prompt is retried alone with the RNG state restored, so one bad
 prompt does not fail its neighbours. The same commit adds `Sequence.token_gap_s` and `token_gap_ms_max` in the
@@ -250,21 +250,21 @@ prompt does not fail its neighbours. The same commit adds `Sequence.token_gap_s`
 answers 503 with `Retry-After` when in-flight requests reach `max_batch + --max-queue` (default 64; serial engine:
 1 + `max_queue`) (see J).
 
-Same-session result: fix 56bcba7 and M4 d726906 run back to back, `git_dirty` false, 0 errors, server restarted
+Same-session result: fix b70bb2d and M4 31c8b64 run back to back, `git_dirty` false, 0 errors, server restarted
 before every run, mean of 3 runs per level. The machine was in its **fast** phase this time (finding I was the slow
 one), so absolute numbers are higher than the tables above. Compare only within this table.
 
 | c | Commit | Throughput tok/s (runs) | TTFT p50 | Gap p50 / p99 / worst | Median per-request worst gap |
 |---|---|---|---|---|---|
-| 1 | fix 56bcba7 | 40.6 (41.3 / 41.5 / 38.9) | 29 ms | 24.0 / 41.8 / 51.6 ms | 40.0 ms |
-| 1 | M4 d726906 | 39.7 (38.9 / 40.7 / 39.6) | 29 ms | 24.0 / 45.6 / 52.3 ms | 42.1 ms |
-| 4 | fix 56bcba7 | 151.5 (143.5 / 172.2 / 138.8) | 66 ms | 27.2 / 39.9 / 72.1 ms | 49.8 ms |
-| 4 | M4 d726906 | 148.1 (156.4 / 143.3 / 144.7) | 83 ms | 27.3 / 35.2 / 124.3 ms | 67.3 ms |
-| 16 | fix 56bcba7 | 591.6 (555.2 / 610.5 / 609.1) | 99 ms | 25.1 / 34.1 / 86.1 ms | 50.3 ms |
-| 16 | M4 d726906 | 456.0 (465.1 / 475.1 / 427.9) | 272 ms | 30.3 / 65.1 / 493.9 ms | 262.7 ms |
+| 1 | fix b70bb2d | 40.6 (41.3 / 41.5 / 38.9) | 29 ms | 24.0 / 41.8 / 51.6 ms | 40.0 ms |
+| 1 | M4 31c8b64 | 39.7 (38.9 / 40.7 / 39.6) | 29 ms | 24.0 / 45.6 / 52.3 ms | 42.1 ms |
+| 4 | fix b70bb2d | 151.5 (143.5 / 172.2 / 138.8) | 66 ms | 27.2 / 39.9 / 72.1 ms | 49.8 ms |
+| 4 | M4 31c8b64 | 148.1 (156.4 / 143.3 / 144.7) | 83 ms | 27.3 / 35.2 / 124.3 ms | 67.3 ms |
+| 16 | fix b70bb2d | 591.6 (555.2 / 610.5 / 609.1) | 99 ms | 25.1 / 34.1 / 86.1 ms | 50.3 ms |
+| 16 | M4 31c8b64 | 456.0 (465.1 / 475.1 / 427.9) | 272 ms | 30.3 / 65.1 / 493.9 ms | 262.7 ms |
 
-Commands: `scripts/bench_piston.sh <logs> results/piston-m4fix` at 56bcba7, then `... results/piston-m4-session2` at
-d726906. Gaps: `python3 scripts/gap_summary.py results/piston-m4fix results/piston-m4-session2` (the same script
+Commands: `scripts/bench_piston.sh <logs> results/piston-m4fix` at b70bb2d, then `... results/piston-m4-session2` at
+31c8b64. Gaps: `python3 scripts/gap_summary.py results/piston-m4fix results/piston-m4-session2` (the same script
 reproduces the original table above from `results/piston-m4`: c16 worst 663.5, median 340.5).
 
 - **c16:** throughput +30% (591.6 against 456.0), well outside the 10.8% run-to-run rule. Worst gap 494 to 86 ms,
@@ -313,7 +313,7 @@ long, so the ratios hold. The lesson from M3 finding I was applied: no cross-ses
 
 ## J. Review of the G fix
 
-Review of the first draft of 56bcba7 found three MAJOR problems, plus two found by a memory test and a perf review.
+Review of the first draft of b70bb2d found three MAJOR problems, plus two found by a memory test and a perf review.
 
 1. **The queue cap let a whole burst through.** Stream requests incremented the in-flight counter only after the
    handler returned, so a burst of requests all saw a low count. *Concept:* a `StreamingResponse` body runs after the
@@ -345,7 +345,7 @@ removed (mutation checked), so it does not prove fix 2. Same lesson as F.
 - Prefix caching would help little with dyno's prompts: prefill is 30 to 40 ms and launch-bound, the same as one
   decode step. Speculative decoding attacks the launch-bound step directly. It needs a draft model, and the
   per-stream rate it improves is the number that fell with batching (31 to 23 tok/s).
-- ~~Fix G before comparing against vLLM at c16.~~ Done (56bcba7): c16 worst gap 86 ms. Caveat: c32 is unmeasured
+- ~~Fix G before comparing against vLLM at c16.~~ Done (b70bb2d): c16 worst gap 86 ms. Caveat: c32 is unmeasured
   (32 rows x 55 tokens is one 1760-token forward, which may not be launch-bound); measure it first in M5.
 - Run vLLM, llama.cpp and piston in the same session, one engine at a time (findings I here and in M3).
 - Fairness for the comparison: same prompts, `max_tokens` 128, fp16, restart before every level.

@@ -1,7 +1,7 @@
 # Milestone 3 findings: KV cache and sampling
 
 Date: 2026-11-28. Model: `Qwen/Qwen2.5-0.5B-Instruct`, float16, transformers 5.24.1, torch 2.11.0+cu128, RTX 5060
-Laptop (8 GB), WSL2. Code: commits a28975a (engine) and ea99df1 (benchmark results, logging fix, `out.cache`, dyno
+Laptop (8 GB), WSL2. Code: commits 83f831e (engine) and f939a81 (benchmark results, logging fix, `out.cache`, dyno
 plot fix). Numbers: `docs/measurements.md`, raw JSON in `results/piston-m3/`, plots in `results/plots/m2-vs-m3/`.
 
 Each finding says what was expected, what happened, the cause, the fix, and the concept behind it. Findings A and B
@@ -65,7 +65,7 @@ trusted.
 
 ## Benchmark: M2 vs M3
 
-Mean of 3 runs per level, server restarted before every run, 9 runs on commit a28975a, `git_dirty` false, 0 errors.
+Mean of 3 runs per level, server restarted before every run, 9 runs on commit 83f831e, `git_dirty` false, 0 errors.
 40 requests at c1 and c4, 64 at c16, `max_tokens` 128; every reply hit 128. Runs listed in order 1/2/3.
 
 | c | M2 tok/s mean (runs) | M3 tok/s mean (runs) | change | M3 spread | M3 per-stream p50 | M3 TTFT p50 s | M3 e2e p50 s | M2 TTFT p50 s |
@@ -105,7 +105,7 @@ Mean of 3 runs per level, server restarted before every run, 9 runs on commit a2
 - Prefill at 3200 (152.96) matches the naive pass (151.78): prefill is the same computation as one naive pass.
 
 **In-engine check during a live run** (c1, 20 requests plus 3 warm-up plus priming, prompts of 40 to 55 tokens, 128
-output tokens, commit ea99df1): decode step median 28.81 ms (range 27.52 to 33.03), which is 34.7 tok/s. dyno's
+output tokens, commit f939a81): decode step median 28.81 ms (range 27.52 to 33.03), which is 34.7 tok/s. dyno's
 per-stream p50 was 34.9 tok/s. The two methods agree; M2 taught us to reconcile timings. Prefill median 32.3 ms. The
 first request after start took 398.4 ms (cold start: CUDA and cuBLAS initialisation); dyno's warm-up excludes it.
 dyno reported 34.0 tok/s, 0 errors.
@@ -141,7 +141,7 @@ These are the same 4 prompts at the same positions where M2's naive loop diverge
 2). So the KV path reproduces HF's cached arithmetic exactly. The divergence is fp16 cached-vs-uncached arithmetic,
 not a bug.
 
-Tests: full suite at a28975a, 96 passed in 492.92 s. After the ea99df1 fixes, targeted engine tests 60 passed in
+Tests: full suite at 83f831e, 96 passed in 492.92 s. After the f939a81 fixes, targeted engine tests 60 passed in
 473.86 s, and `tests/test_load.py` 17 passed.
 
 ## A. Tokenizer shared across threads (reviewer MAJOR)
@@ -180,7 +180,7 @@ made 3 tests fail; restored.
 loggers). The test used pytest `caplog`, which captures regardless of configuration, so it passed. Found by grepping
 the benchmark server logs.
 
-**Fix.** `logging.basicConfig` in `main()` (ea99df1).
+**Fix.** `logging.basicConfig` in `main()` (f939a81).
 
 **Concept.** A test that captures logs proves the call happens, not that a human will see the output.
 
@@ -189,14 +189,14 @@ the benchmark server logs.
 **What happened.** We first read the cache from `out.past_key_values`, a deprecated property in transformers 5.24 that
 logs a warning. The warning showed in the benchmark server log.
 
-**Fix.** `out.cache` (ea99df1). Lesson: read the server log after a benchmark, not only the JSON.
+**Fix.** `out.cache` (f939a81). Lesson: read the server log after a benchmark, not only the JSON.
 
 ## E. dyno plot merged two runs into one line
 
 **What happened.** dyno grouped plot series by engine name. `piston-m2` and `piston-m3` are both `piston`, so the
 first comparison plot averaged them into a single line.
 
-**Fix.** Label by result directory when several paths are given (ea99df1, test added).
+**Fix.** Label by result directory when several paths are given (f939a81, test added).
 
 ## F. Benchmark tooling mistakes, twice
 
@@ -262,7 +262,7 @@ the 32k limit the server accepts (about 9.3 GB of logits), would not fit in 8 GB
 **Fix.** `LOGITS_TO_KEEP = 1` in `runner.py`, passed on every forward in both modes. Greedy outputs did not change:
 the naive loop still matches the golden file exactly, both strict checks pass, and KV against golden shows the same 4
 near-ties. Test `test_every_forward_keeps_only_last_position_logits` records the logits shape of every pass;
-setting the constant to 0 (keep all) makes both cases fail. Re-benchmark at c1 (683d755): 36.6 tok/s, TTFT p50 0.031 to 0.033 s, the same within noise as the pre-fix commit. At 40 to 55-token prompts the saving is about 1 ms of prefill, so the fix is about memory and long prompts, not this benchmark. See finding I for how that baseline was obtained.
+setting the constant to 0 (keep all) makes both cases fail. Re-benchmark at c1 (9f8d90d): 36.6 tok/s, TTFT p50 0.031 to 0.033 s, the same within noise as the pre-fix commit. At 40 to 55-token prompts the saving is about 1 ms of prefill, so the fix is about memory and long prompts, not this benchmark. See finding I for how that baseline was obtained.
 
 **Concept.** The *LM head* turns the final hidden state into one score per vocabulary token. It is one of the
 largest matrices in a small model (136M of Qwen 0.5B's 494M parameters, tied with the input embedding), and only the
@@ -273,17 +273,17 @@ position's logits.
 
 **Expected.** The c1 re-bench after H would match M3 (34.9 tok/s) or beat it slightly.
 
-**What happened.** First three runs on 683d755: 32.6 / 30.7 / 32.1 tok/s, and the in-engine decode step median rose
+**What happened.** First three runs on 9f8d90d: 32.6 / 30.7 / 32.1 tok/s, and the in-engine decode step median rose
 to 31 to 33 ms (28.8 in the M3 live check). The decode path's only change is a no-op slice, so this looked wrong. An
 interleaved A/B in one process (alternating with and without `logits_to_keep`, 60 rounds) put the code's effect on
-decode at +0.19 ms, under 1%. The pre-fix commit be9119b, benchmarked straight after, gave 31.4, then 36.7, 36.9:
-slow, then fast. 683d755 again: 36.0 / 36.6 / 37.3. Decode step medians tracked tok/s in every run (32.7 ms at
+decode at +0.19 ms, under 1%. The pre-fix commit d77ac75, benchmarked straight after, gave 31.4, then 36.7, 36.9:
+slow, then fast. 9f8d90d again: 36.0 / 36.6 / 37.3. Decode step medians tracked tok/s in every run (32.7 ms at
 31.4 tok/s, 25.6 ms at 37.3).
 
 **Cause.** Not identified. The same code moved 15% with nothing changed in the repo. Candidates: laptop power or
 thermal state, GPU clock policy under WSL2, other Windows load. Afterwards the GPU sat at P8 idle, 63 C, on AC power.
 
-**What we did.** The M4 baseline at c1 is the last set (36.6 tok/s, 3.6% spread), measured minutes after be9119b's
+**What we did.** The M4 baseline at c1 is the last set (36.6 tok/s, 3.6% spread), measured minutes after d77ac75's
 matching fast-phase runs. The slow-phase runs are kept in `results/m3-drift/`, not in the baseline directory.
 
 **Lesson.** A between-commit comparison is only fair if the machine is in the same state for both. When a change
@@ -316,5 +316,5 @@ commits in the same session.
 - Measure against `results/piston-m3h/` at c1 (36.6 tok/s, after finding H) and `results/piston-m3/` at c4/c16, one
   `dyno run --concurrency <c>` per level, server restarted every run. Given finding I, re-run the M3 commit in the same
   session as M4 before claiming a speed-up.
-- Done before M4 (683d755): `Sequence` lives in `piston/sequence.py` with `cache: DynamicCache | None`; every forward
+- Done before M4 (9f8d90d): `Sequence` lives in `piston/sequence.py` with `cache: DynamicCache | None`; every forward
   passes `logits_to_keep=1` (finding H). Batched prefill must keep doing so.

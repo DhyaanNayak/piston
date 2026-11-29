@@ -1,7 +1,7 @@
 # Milestone 1 findings: the `dyno` benchmark harness
 
 Date: 2026-11-27. Model: `qwen2.5:0.5b-instruct-fp16` on Ollama 0.40.18, RTX 5060 Laptop (8 GB), WSL2.
-Code: branch `milestone-1-dyno`, commits 77da840, 08bb50d, 64a5ae3. Numbers: `docs/measurements.md`, raw JSON in
+Code: branch `milestone-1-dyno`, commits 1891f48, 40d0bf5, 43782ab. Numbers: `docs/measurements.md`, raw JSON in
 `results/ollama/`.
 
 Each finding says what was expected, what happened, the cause, the fix, and the concept behind it. Findings 1 to 4
@@ -188,7 +188,7 @@ can be traced to the code that produced it.
 harness's own output files, which the plan says to commit, made every later run report "dirty".
 
 **Fix.** Unknown is recorded as unknown (`null`), git state is read once per invocation, and files under
-`results/` do not count as dirty. All 18 baseline files record commit 08bb50d and a clean tree.
+`results/` do not count as dirty. All 18 baseline files record commit 40d0bf5 and a clean tree.
 
 **Concept.** Provenance is part of the measurement. A benchmark number without the commit, model, settings and
 command that produced it cannot be reproduced or compared later.

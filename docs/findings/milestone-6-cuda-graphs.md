@@ -1,7 +1,7 @@
 # Milestone 6 findings: a hand-written forward, a slot cache and CUDA-graph replay
 
 Date: 2026-11-28 (research and build in the afternoon, recorded benchmark session 21:08 to 22:59). Model:
-`Qwen/Qwen2.5-0.5B-Instruct`, float16 in every engine. RTX 5060 Laptop (8 GB), WSL2. Engine code: commit b9086f3
+`Qwen/Qwen2.5-0.5B-Instruct`, float16 in every engine. RTX 5060 Laptop (8 GB), WSL2. Engine code: commit df75782
 (branch `m6-cuda-graphs`). Numbers: `docs/measurements.md`; raw JSON in `results/m6/<workload>/<engine>/`; summary
 from `python3 scripts/m6_summary.py results/m6 ~/bench-logs/m6`.
 
@@ -16,7 +16,7 @@ a decode step. A *decode step* is one pass through the model that produces one n
 
 ## Setup
 
-- **Engines, all run from commit b9086f3.** *piston M6*: `piston` with its new default `--scheduler graph`.
+- **Engines, all run from commit df75782.** *piston M6*: `piston` with its new default `--scheduler graph`.
   *piston M5*: the same commit with `--scheduler continuous`, which is the M5 code path unchanged (so the comparison
   is one commit, two schedulers, same session). llama.cpp b12823: `llama-server -ngl 99 -np 32 -c 65536
   --cache-ram 0`. vLLM 0.34.0: `vllm serve --dtype float16 --gpu-memory-utilization 0.35 --max-model-len 4096`.
