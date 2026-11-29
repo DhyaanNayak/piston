@@ -3,33 +3,29 @@
 Usage: python3 scripts/m6_summary.py [results/m6] [~/bench-logs/m6]
 
 tok/s = mean over runs of dyno's summary throughput; spread = (max - min) / mean. TTFT pXX = mean over runs of each
-run's percentile, with the scripts/gap_summary.py convention (sorted value at index round(p/100 x (n-1))). Also
+run's percentile, with the scripts/_stats.py convention (sorted value at index round(p/100 x (n-1))). Also
 checks what makes a run usable: 0 errors, clean tree, one commit, every request at its max_tokens. With a log dir,
 adds the median of the server's own `decode_step_ms_mean` and `prefill_ms` (piston engines only).
 """
-import glob, json, os, re, statistics as st, sys
+import glob
+import os
+import re
+import statistics as st
+import sys
 
-
-def pct(xs, p):
-    xs = sorted(xs)
-    return xs[min(len(xs) - 1, int(round(p / 100 * (len(xs) - 1))))]
-
+from _stats import load_runs, pct, ttfts
 
 root = sys.argv[1] if len(sys.argv) > 1 else "results/m6"
 logs = os.path.expanduser(sys.argv[2]) if len(sys.argv) > 2 else None
 for workload in sorted(os.listdir(root)):
     print(f"\n== {workload}")
     for engine in sorted(os.listdir(f"{root}/{workload}")):
-        by = {}
-        for f in sorted(glob.glob(f"{root}/{workload}/{engine}/*.json")):
-            j = json.load(open(f))
-            by.setdefault(j["concurrency"], []).append(j)
-        for c, runs in sorted(by.items()):
+        for c, runs in load_runs(f"{root}/{workload}/{engine}").items():
             tput = [j["summary"]["throughput_tok_s"] for j in runs]
             p50, p90, bad = [], [], []
             for j in runs:
                 ok = [r for r in j["requests"] if not r["error"]]
-                ttft = [r["t_first"] - r["t_send"] for r in ok]
+                ttft = ttfts(j)
                 p50.append(pct(ttft, 50))
                 p90.append(pct(ttft, 90))
                 short = sum(r["output_tokens"] != r["max_tokens"] for r in ok)

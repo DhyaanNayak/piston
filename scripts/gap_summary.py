@@ -2,13 +2,13 @@
 
 Usage: python3 scripts/gap_summary.py results/<dir> [results/<dir> ...]
 """
-import json, sys, glob, statistics as st
-def pct(xs, p): xs = sorted(xs); return xs[min(len(xs)-1, int(round(p/100*(len(xs)-1))))]
+import statistics as st
+import sys
+
+from _stats import load_runs, pct
+
 for d in sys.argv[1:]:
-    by = {}
-    for f in sorted(glob.glob(f"{d}/*.json")):
-        j = json.load(open(f)); by.setdefault(j["concurrency"], []).append(j)
-    for c, runs in sorted(by.items()):
+    for c, runs in load_runs(d).items():
         gaps, worst, ttft, tput, commits, dirty, errs = [], [], [], [], set(), set(), 0
         for j in runs:
             commits.add(j["git_commit"][:7]); dirty.add(j["git_dirty"]); tput.append(j["summary"]["throughput_tok_s"])

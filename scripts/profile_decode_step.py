@@ -42,7 +42,7 @@ def make_batch(runner, B):
 
 
 def run_manual(runner, seqs, mask, cache, n, warm):
-    rows, cache_ev = [], []
+    rows = []
     for i in range(warm + n):
         toks = [s.output_ids[-1] for s in seqs]
         t0 = sync_now()

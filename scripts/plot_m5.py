@@ -1,7 +1,5 @@
 """M5 charts from results/m5/<stage>/*.json (mean of runs per level). Needs the `plot` extra.
 Usage: uv run --extra plot python scripts/plot_m5.py"""
-import json
-import statistics as st
 from pathlib import Path
 
 import matplotlib
@@ -9,25 +7,15 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+from _stats import level_means
+
 ROOT = Path(__file__).resolve().parent.parent
 RES, OUT = ROOT / "results" / "m5", ROOT / "results" / "plots" / "m5"
 LEVELS = [1, 4, 16, 32]
 
 
-def pct(vals, p):  # same convention as scripts/gap_summary.py: index round(p/100 * (n-1))
-    s = sorted(vals)
-    return s[min(len(s) - 1, int(round(p / 100 * (len(s) - 1))))]
-
-
 def load(stage):
-    """{concurrency: {"tps": mean tok/s, "p50": mean of run TTFT p50, "p90": ...}} (mean over runs)."""
-    runs = {}
-    for f in sorted((RES / stage).glob("*.json")):
-        d = json.load(open(f))
-        ttft = [r["t_first"] - r["t_send"] for r in d["requests"] if r.get("t_first") is not None]
-        runs.setdefault(d["concurrency"], []).append(
-            (d["summary"]["throughput_tok_s"], pct(ttft, 50) * 1000, pct(ttft, 90) * 1000))
-    return {c: dict(zip(("tps", "p50", "p90"), (st.mean(x) for x in zip(*v)))) for c, v in runs.items()}
+    return level_means(RES / stage)
 
 
 def series(stage, key):

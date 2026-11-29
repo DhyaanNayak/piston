@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Benchmark one engine: RUNS x LEVELS, engine restarted before every run (CLAUDE.md protocol), one engine on the GPU.
+# Benchmark one engine: RUNS x LEVELS, engine restarted before every run (docs/benchmarking.md), one engine on the GPU.
 # Usage: ENGINE=piston|vllm|llamacpp [WORKLOAD=standard|shared_prefix] [LEVELS="1 4 16 32"] [RUNS=3]
 #        [PISTON_SRC=<worktree>/src] [LABEL=<engine label>] [EXTRA="<extra server flags>"]
 #        scripts/bench_engine.sh <log_dir> <results_dir>
+# Engine locations: VLLM_BIN, LLAMA_SERVER and LLAMA_GGUF override the defaults under ~/.local (see README).
 # PISTON_SRC runs piston from another checkout (an older milestone's worktree) with this repo's venv.
 # Processes are tracked by the PID we started and by the port, never by matching command text (M1 #11, M3 F).
 set -u
 [ $# -eq 2 ] || { echo "usage: $0 <log_dir> <results_dir>"; exit 2; }
 ENGINE=${ENGINE:?set ENGINE}; WORKLOAD=${WORKLOAD:-standard}; RUNS=${RUNS:-3}; LEVELS=${LEVELS:-1 4 16 32}
 EXTRA=${EXTRA:-}; LABEL=${LABEL:-$ENGINE}
-REPO=/home/user/code/piston; HF_MODEL=Qwen/Qwen2.5-0.5B-Instruct
+REPO=$(cd "$(dirname "$0")/.." && pwd); HF_MODEL=Qwen/Qwen2.5-0.5B-Instruct
 mkdir -p "$1" "$2"; LOGS=$(realpath "$1"); OUT=$(realpath "$2")
 exec 9>"$LOGS/bench.lock"; flock -n 9 || { echo "another bench holds the lock"; exit 1; }
 cd "$REPO"
@@ -28,11 +29,12 @@ start() {  # $1 = server log; sets pid
   case $ENGINE in
     piston) PYTHONPATH=${PISTON_SRC:-} .venv/bin/piston --port $PORT $EXTRA > "$1" 2>&1 & ;;
     # --gpu-memory-utilization 0.35: 1.37 GiB KV is >20 slots x 4096 tokens; the plan's 0.7 is not needed for 0.5B.
-    vllm) ~/.local/vllm-venv/bin/vllm serve $HF_MODEL --dtype float16 --gpu-memory-utilization 0.35 \
+    vllm) ${VLLM_BIN:-$HOME/.local/vllm-venv/bin/vllm} serve $HF_MODEL --dtype float16 --gpu-memory-utilization 0.35 \
             --max-model-len 4096 --port $PORT $EXTRA > "$1" 2>&1 & ;;
     # -c is shared across slots: 32 slots x 2048 tokens (prompt <= ~1100 + 128 new). --cache-ram 0: the default
     # 8 GiB host prompt cache does not fit next to a 9.9 GB WSL2 VM; per-slot prompt reuse (cache_prompt) stays on.
-    llamacpp) ~/.local/llama.cpp/llama-b12823/llama-server -m ~/.local/models/qwen2.5-0.5b-instruct-f16.gguf \
+    llamacpp) ${LLAMA_SERVER:-$HOME/.local/llama.cpp/llama-b12823/llama-server} \
+            -m ${LLAMA_GGUF:-$HOME/.local/models/qwen2.5-0.5b-instruct-f16.gguf} \
             -ngl 99 -np 32 -c 65536 --cache-ram 0 --port $PORT $EXTRA > "$1" 2>&1 & ;;
   esac
   pid=$!
