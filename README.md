@@ -1,45 +1,98 @@
 # piston
 
-A small LLM inference engine written by hand to learn how serving engines work, plus `dyno`, the load-test harness
-that measured every step. One model (Qwen2.5-0.5B-Instruct, fp16), one GPU (RTX 5060, 8 GB, under WSL2).
+A small LLM inference engine written by hand to learn what a serving engine does, and `dyno`, the load-test
+harness that measured every step of it.
 
-`transformers` supplies the weights and the tokenizer. The generation loop, KV cache, sampling, batching scheduler,
-prefix cache and (from Milestone 6) the forward pass itself are written here.
+`transformers` supplies the weights and the tokenizer. Everything else is written here: the generation loop, the KV
+cache, sampling, a continuous-batching scheduler, a prefix cache and, in the last milestone, the forward pass
+itself, replayed as a CUDA graph.
 
-**Result.** Throughput in tokens per second, 128 output tokens per request, mean of 3 runs, all four engines run
-interleaved in one session from one commit (`results/m6/standard/`):
+One model (Qwen2.5-0.5B-Instruct, fp16) on one GPU (RTX 5060, 8 GB, under WSL2). On that setup piston is faster
+than llama.cpp at every load and within 1.5x to 1.8x of vLLM.
 
-| Concurrent requests | 1 | 4 | 16 | 32 |
+![Throughput against concurrency for piston, llama.cpp and vLLM](results/plots/readme/engines.png)
+
+| Tokens per second at N concurrent requests | 1 | 4 | 16 | 32 |
 |---|---|---|---|---|
-| piston, Milestone 6 (CUDA graphs) | 163 | 609 | 2003 | 3382 |
-| piston, Milestone 5 path | 40 | 130 | 484 | 874 |
+| vLLM 0.34.0 | 246 | 992 | 3,474 | 6,025 |
+| **piston, Milestone 6** | **163** | **609** | **2,003** | **3,382** |
 | llama.cpp b12823 | 130 | 279 | 425 | 490 |
-| vLLM 0.34.0 | 246 | 992 | 3474 | 6025 |
+| piston, Milestone 5 | 40 | 130 | 484 | 874 |
 
-![throughput, four engines, two workloads](results/plots/m6/throughput_log.png)
+128 output tokens per request, short prompts, mean of 3 runs. All four engines ran interleaved in one session from
+one commit; raw results are in `results/m6/standard/`. On a second workload with a 1,037-token shared system prompt
+the order is the same, except that piston and llama.cpp tie at one request (139 against 138).
 
-The story of how it got there, one measured step at a time, is in [WRITEUP.md](WRITEUP.md).
+## How it got there
 
-## What is in the repo
+The engine was built in six steps. Each adds one idea that production engines use, and each was benchmarked against
+the step before it.
 
-| Path | What |
-|---|---|
-| `src/dyno/` | Load-test harness for any OpenAI-compatible endpoint. Depends only on `httpx`; never imports `piston` or `torch`. |
-| `src/piston/` | The engine: OpenAI-style `POST /v1/chat/completions` with streaming, `max_tokens`, `temperature`, `top_p`, `seed`. |
-| `tests/` | 270 tests, including the golden-output checks and failure paths (worker error, client disconnect, shutdown). |
-| `scripts/` | The benchmark runner and the small measurement scripts behind individual numbers. |
-| `results/` | Raw JSON for every recorded run, and the plots. |
-| `docs/findings/` | One document per milestone: what was expected, what happened, the cause, the fix, what is still unexplained. |
-| `docs/measurements.md` | Every number with its date, command and model. |
-| `docs/benchmarking.md` | The benchmark protocol and the correctness policy. |
+![Throughput at 16 concurrent requests after each milestone](results/plots/readme/milestones.png)
 
-The engine has three decode paths, kept side by side so each can be measured against the last from one commit:
+| Milestone | Idea | What it bought |
+|---|---|---|
+| 1 | `dyno`, the harness, built first | A baseline, and the rule that every engine restarts before every run: identical sweeps against Ollama differed by up to 119% |
+| 2 | Naive loop: re-run the whole sequence for every token | 35 tok/s at any load; requests queue |
+| 3 | KV cache | +12% on short prompts, 6x per step at 3,200 tokens |
+| 4 | Continuous batching | 12.7x at 16 concurrent requests, because a step costs the same at batch 1 and batch 16 |
+| 5 | Prefix cache | +20 to 34% throughput on a shared system prompt, and p90 time to first token from 1,535 ms to 257 ms |
+| 6 | Hand-written forward, replayed as a CUDA graph | 3.9x to 4.7x at every load |
+
+Milestones 2 to 5 in the chart come from one benchmark session and Milestone 6 from another; the Milestone 5 engine
+measured 491 and 484 tok/s in the two.
+
+## The finding that shaped the project
+
+A decode step on this model took about 24 ms whether it served 1 request or 32. The GPU was idle most of that time.
+The CPU needed 24 ms to *issue* the step: about a thousand small GPU kernel launches at 10 to 15 microseconds each.
+The engine was **launch-bound**, not compute-bound.
+
+That explains why the KV cache barely helped on short prompts, why batching was nearly free, and why the fix in
+Milestone 6 worked: a CUDA graph records the launches once and replays them with a single call.
+
+![Time for one decode step under each approach](results/plots/readme/decode_step.png)
+
+Writing a leaner forward pass with fewer operations hardly moved the step, because most operations launch nothing.
+`torch.compile` got part of the way. Recording the graph by hand got the rest, and left a step bound by how fast
+the GPU can read the model's 1 GB of weights. In the live server that step is 5.9 ms.
+
+## How it works
+
+```mermaid
+flowchart LR
+    C[Clients] -->|POST /v1/chat/completions| H[HTTP layer<br/>FastAPI, server-sent events]
+    H -->|job queue| S[Scheduler<br/>admit, prefill, step, evict]
+    S -->|one forward pass per step<br/>for every active request| M[Model runner<br/>weights, KV cache slots, CUDA graphs]
+    M -->|next token per request| S
+    S -->|per-request token queue| H
+    H -->|stream| C
+```
+
+The HTTP layer runs on an asyncio event loop. The scheduler and the model share one GPU thread, so one forward pass
+runs at a time and only that thread touches the cache.
+
+Three decode paths are kept side by side, so each can be measured against the last from the same commit:
 
 | `--scheduler` | Milestone | What it is |
 |---|---|---|
-| `graph` (default) | 6 | Hand-written Qwen2 forward, a preallocated slot cache, the decode step replayed as a CUDA graph. A request's prompt plus `max_tokens` must fit one slot (2048 tokens by default). |
-| `continuous` | 4-5 | Continuous batching over the Hugging Face forward, with prefix caching. |
-| `serial` | 3 | One request at a time with a KV cache (`--mode naive` is Milestone 2's cache-free loop). |
+| `graph` (default) | 6 | Hand-written Qwen2 forward over a cache preallocated as 32 slots of 2,048 tokens; one CUDA graph per batch size and attention window, 28 in all, recorded at start-up |
+| `continuous` | 4 and 5 | Continuous batching over the Hugging Face forward: caches are padded, merged and evicted as requests join and leave; shared system prompts are cached |
+| `serial` | 3 | One request at a time with a KV cache (`--mode naive` is Milestone 2's cache-free loop) |
+
+## How correctness is checked
+
+An optimisation that changes the output is a bug, and most cache and batching bugs produce fluent text that is
+subtly wrong. Two gates run in the test suite ([docs/benchmarking.md](docs/benchmarking.md)):
+
+- **Strict:** greedy output is token-identical to a reference that does the same arithmetic (Hugging Face
+  `generate` for the first five milestones; the same forward without graphs for the sixth).
+- **Golden file:** against tokens saved from the naive loop, a difference passes only where the top two logits are
+  within 0.0625, which is an fp16 rounding tie.
+
+In fp32, where rounding ties do not flip, all seven decode paths produce identical tokens on all 20 test prompts
+([docs/findings/plan-checks.md](docs/findings/plan-checks.md)). The suite has 270 tests, including failure paths:
+a worker error, a client disconnect, NaN logits and shutdown mid-request.
 
 ## Run it
 
@@ -47,13 +100,25 @@ Needs Linux or WSL2, an NVIDIA GPU and [uv](https://docs.astral.sh/uv/). Torch i
 
 ```bash
 uv sync --extra engine --extra plot
-uv run pytest -q                      # about 13 to 25 minutes; downloads the model on first use
-uv run piston --port 8000             # start the engine (records 28 CUDA graphs first, about 6.5 s)
+uv run piston --port 8000        # records 28 CUDA graphs first, about 6.5 s
+```
+
+```bash
 curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"qwen2.5-0.5b","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"What is a KV cache?"}]}'
 ```
 
-Measure any OpenAI-compatible endpoint (only `httpx` needed: `uv sync` is enough):
+The endpoint takes `stream`, `max_tokens`, `temperature`, `top_p` and `seed`, so any OpenAI client works.
+
+Run the tests (13 to 25 minutes on this GPU; the model downloads on first use):
+
+```bash
+uv run pytest -q
+```
+
+## Measure any endpoint with dyno
+
+`dyno` works against any OpenAI-compatible streaming endpoint and needs only `httpx`.
 
 ```bash
 uv run dyno run --base-url http://127.0.0.1:8000/v1 --model qwen2.5-0.5b --engine piston \
@@ -61,9 +126,12 @@ uv run dyno run --base-url http://127.0.0.1:8000/v1 --model qwen2.5-0.5b --engin
 uv run --extra plot dyno plot results/scratch -o results/scratch/plots
 ```
 
+It reports time to first token, tokens per second per stream, total throughput and p50/p90/p99 latency. Each run
+writes one JSON file with the raw per-request timings, the commit and whether the tree was clean.
+
 ## Reproduce the benchmarks
 
-One command per engine. Each runs 3 rounds of concurrency 1, 4, 16 and 32, restarting the engine before every run:
+One command per engine. Each runs concurrency 1, 4, 16 and 32 three times and restarts the engine before every run.
 
 ```bash
 ENGINE=piston   scripts/bench_engine.sh ~/bench-logs/piston results/scratch/piston
@@ -72,16 +140,16 @@ ENGINE=llamacpp scripts/bench_engine.sh ~/bench-logs/llamacpp results/scratch/ll
 ENGINE=vllm     scripts/bench_engine.sh ~/bench-logs/vllm results/scratch/vllm
 ```
 
-- `WORKLOAD=shared_prefix` switches to the 1037-token shared system prompt; `LEVELS="1 4"` and `RUNS=1` shorten a run.
-- llama.cpp and vLLM are not installed by this repo. The script expects them under `~/.local`; point it elsewhere
-  with `LLAMA_SERVER`, `LLAMA_GGUF` (an f16 GGUF of the same model) and `VLLM_BIN` (vLLM in its own venv).
-- To compare engines fairly, run them interleaved (`RUNS=1`, three rounds), not three runs of one engine in a row.
-  The reasons are in [docs/benchmarking.md](docs/benchmarking.md).
-- Commit first: dyno marks a run from a dirty tree and such runs are not recorded.
-- Summaries and charts: `python3 scripts/m6_summary.py results/m6`, `uv run --extra plot python scripts/plot_m6.py`.
+- `WORKLOAD=shared_prefix` switches to the shared system prompt. `LEVELS="1 4"` and `RUNS=1` shorten a run.
+- llama.cpp and vLLM are not installed by this repo. The script looks under `~/.local`; point it elsewhere with
+  `LLAMA_SERVER`, `LLAMA_GGUF` (an f16 GGUF of the same model) and `VLLM_BIN` (vLLM in its own environment).
+- Commit before benchmarking. dyno marks a run made from a dirty tree, and such runs are not recorded.
+- To compare engines, run them interleaved (`RUNS=1`, three rounds). This machine drifts about 15% within half an
+  hour, so numbers from different sessions are not comparable.
+- Charts and summaries: `scripts/plot_readme.py`, `scripts/plot_m6.py`, `scripts/m6_summary.py`.
 
-**Earlier milestones** are tagged `milestone-1` to `milestone-6`. To benchmark an old engine with the current
-harness, check its tag out as a worktree and point `PISTON_SRC` at it (absolute path):
+Every milestone is tagged, `milestone-1` to `milestone-6`. To benchmark an older engine with the current harness,
+check its tag out as a worktree and point `PISTON_SRC` at it:
 
 ```bash
 git worktree add ../piston-m3 milestone-3
@@ -89,12 +157,31 @@ ENGINE=piston PISTON_SRC=$(realpath ../piston-m3/src) LABEL=piston-m3 LEVELS="1 
   scripts/bench_engine.sh ~/bench-logs/m3 results/scratch/piston-m3
 ```
 
-The recorded Milestone 6 numbers come from the `milestone-6` tag. Commits after it changed documentation, scripts
-and one small non-performance fix; they were tested but not re-benchmarked.
+The recorded Milestone 6 numbers come from the `milestone-6` tag. Later commits changed documentation, scripts and
+one small non-performance fix; they were tested but not re-benchmarked.
+
+## Repository
+
+| Path | What |
+|---|---|
+| `src/piston/` | The engine. `model.py`, `slots.py`, `graph_scheduler.py` are the Milestone 6 path; `scheduler.py`, `batch.py`, `prefix_cache.py` the Milestone 4 and 5 path; `runner.py` the serial loops |
+| `src/dyno/` | The harness. Never imports `piston` or `torch` |
+| `tests/` | 270 tests and the golden file |
+| `scripts/` | The benchmark runner and the small scripts behind individual measurements |
+| `results/` | Raw JSON for every recorded run, and the plots |
+| [WRITEUP.md](WRITEUP.md) | The whole story in about 1,800 words |
+| [docs/findings/](docs/findings/) | One document per milestone: what was expected, what happened, the cause, the fix, and what is still unexplained |
+| [docs/measurements.md](docs/measurements.md) | Every number with its date and command |
+| [docs/benchmarking.md](docs/benchmarking.md) | The benchmark protocol and the correctness policy |
 
 ## Limits
 
-- Built for one model family (Qwen2-style) at fp16. No quantisation, no multi-GPU, no custom kernels.
-- The graph path refuses requests longer than one slot and holds about 768 MiB of cache from start-up.
-- All latency numbers are closed-loop, so percentiles are optimistic.
-- vLLM is still 1.5x to 2.1x faster at every load.
+- One model family (Qwen2-style) at fp16. No quantisation, no multi-GPU, no custom kernels.
+- The default scheduler refuses a request longer than one slot (2,048 tokens) and holds about 768 MiB of cache
+  from start-up.
+- Long prompts are not chunked: a 1,500-token prompt arriving mid-stream pauses the running streams for about
+  70 ms.
+- Latency is measured closed-loop, so percentiles are optimistic compared with real traffic.
+- Everything was measured under WSL2 on one laptop GPU. A kernel launch costs 10 to 15 microseconds here; on native
+  Linux the gap between the milestones would probably be smaller.
+- vLLM is still 1.5x to 2.1x faster at every load. Where the rest of the gap comes from is in the write-up.
