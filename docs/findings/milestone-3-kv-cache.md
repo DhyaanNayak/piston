@@ -59,7 +59,7 @@ trusted.
    for a naive pass.
 3. **"Cutting fixed overhead (fewer launches, CUDA graphs) is a separate optimisation."** Stands. The 25 to 33 ms
    floor is now nearly the whole decode step.
-4. **"The golden rule needs a near-tie tolerance."** Applied (policy in CLAUDE.md). The 4 near-tie divergences are
+4. **"The golden rule needs a near-tie tolerance."** Applied (policy in `docs/benchmarking.md`). The 4 near-tie divergences are
    exactly the 4 from M2 finding 2.
 5. **"Measure against `results/piston-m2/`, restarting per level."** Done.
 
@@ -123,7 +123,7 @@ Config: 24 layers, 2 KV heads, head_dim 64, fp16 (2 bytes).
 
 ## Correctness
 
-Policy from CLAUDE.md: two checks.
+Policy (`docs/benchmarking.md`): two checks.
 
 - **Strict.** KV greedy output is token-identical to `generate(use_cache=True, do_sample=False,
   repetition_penalty=1.0)` on all 20 prompts.

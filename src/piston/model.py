@@ -15,7 +15,7 @@ recorded. The forward here is written for fixed shapes instead:
 
 The maths follows HF's Qwen2 (RMSNorm in float32, rotary embedding on queries and keys, grouped-query attention,
 SiLU-gated MLP), but the operation order inside attention differs, so fp16 rounding differs: outputs agree with HF
-up to near-ties (CLAUDE.md golden policy), not bit for bit.
+up to near-ties (golden policy, docs/benchmarking.md), not bit for bit.
 """
 from __future__ import annotations
 

@@ -118,7 +118,7 @@ no per-step Python bookkeeping for joins and leaves (finding G).
 
 ## Correctness
 
-Policy from CLAUDE.md: two checks.
+Policy (`docs/benchmarking.md`): two checks.
 
 - **Strict.**
   - Static batches of 4 and 16 are token-identical to `generate(input_ids=<same left-padded batch>,

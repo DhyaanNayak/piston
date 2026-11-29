@@ -2,6 +2,10 @@
 
 Every memory and latency figure used in this project, measured on this machine. One row per measurement.
 
+Rows are a log: each command is as it was run on that date. `scripts/bench_piston.sh` (rows of 28 Nov) was removed
+after Milestone 6; it exists at tags `milestone-3` to `milestone-6`, and `ENGINE=piston LEVELS="1 4 16"
+scripts/bench_engine.sh` is the equivalent. The 27 Nov Ollama rows do not reproduce (see the baseline rerun row).
+
 | Date | What | Value | Command | Model / precision | Notes |
 |------|------|-------|---------|-------------------|-------|
 | 2026-11-27 | Idle VRAM baseline (desktop + WSL, no engine running) | 747 MiB used, 7064 MiB free of 8151 MiB | `nvidia-smi --query-gpu=memory.used,memory.free,memory.total --format=csv` | none | torch.cuda.mem_get_info: 6.78 / 7.96 GiB free/total |

@@ -270,8 +270,8 @@ Ordered by expected gain at low concurrency. All estimates, none measured.
 - **Record the prefix-hit prefill and small-group prefills** (finding F): TTFT on long prompts, and the 3 ms per
   step at c32.
 - **Finer window buckets** (finding E): up to about 1.3 ms per step at c32 on 1200-token contexts.
-- **Cheaper HTTP path:** uvloop/httptools, a simpler per-token hand-off. dyno counts tokens by stream chunks, so
-  merging tokens into one chunk would need a harness change first.
+- **Cheaper HTTP path:** uvloop/httptools, a simpler per-token hand-off. dyno times each token by its stream chunk
+  (per-stream tok/s and gaps), so merging tokens into one chunk would need a harness change first.
 - **Quantised weights** are the only way under the memory-bandwidth floor, and are out of scope (no custom
   kernels).
 - Still open from M5: chunked prefill, an open-loop load generator in dyno.

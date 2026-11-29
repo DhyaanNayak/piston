@@ -401,7 +401,7 @@ def test_move_copies_exactly_the_row_and_decodes_identically(runner, eager_engin
     assert torch.equal(moved, ref)
 
 
-# --- golden policy (CLAUDE.md): graph == no-graph strictly; against the golden file only within near-ties ---
+# --- golden policy (docs/benchmarking.md): graph == no-graph strictly; against the golden file only within near-ties ---
 
 def test_every_dyno_prompt_graph_equals_eager_and_matches_golden_within_near_ties(runner, graph_engine, eager_engine):
     golden = json.loads(GOLDEN.read_text())["prompts"]

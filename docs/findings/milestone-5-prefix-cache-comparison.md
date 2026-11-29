@@ -105,7 +105,7 @@ logits of M4 finding D.
 **Happened.** If using an entry raised, the entry stayed in the cache and the next request tried it again and failed
 again. **Fix.** A failing entry is discarded (`PrefixStore.discard`), so a retry cannot hit it again. **Concept.** A cache
 must be able to evict what is broken, not only what is old. Failure-path tests are required for every engine change
-(CLAUDE.md); M2 had the same lesson.
+(`docs/benchmarking.md`); M2 had the same lesson.
 
 ### Workload fix: answers stopped early
 
