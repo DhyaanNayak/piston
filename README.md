@@ -23,6 +23,56 @@ than llama.cpp at every load and within 1.5x to 1.8x of vLLM.
 one commit; raw results are in `results/m6/standard/`. On a second workload with a 1,037-token shared system prompt
 the order is the same, except that piston and llama.cpp tie at one request (139 against 138).
 
+## dyno: a load tester for any OpenAI-compatible endpoint
+
+`dyno` is the part of this repo that is useful on its own. It load-tests any server that speaks the OpenAI
+streaming chat API, and every throughput and latency number in this README came from it. The same command, with a
+different URL, measured piston, Ollama, llama.cpp and vLLM.
+
+```bash
+uv sync      # dyno needs only httpx; no torch, no GPU
+uv run dyno run --base-url http://localhost:11434/v1 --model qwen2.5:0.5b-instruct-fp16 \
+  --engine ollama-crosscheck --concurrency 1 --warmup 3 \
+  --warmup-prompts src/dyno/workloads/standard_warmup.jsonl --out results/scratch
+```
+
+```
+engine       conc   ok  err     tok/s  ttft p50  ttft p99   e2e p50  vram MiB
+ollama-crosscheck    1   40    0     115.1     0.052     1.543      1.05      2796
+```
+
+That is the real output of the Ollama run recorded in `results/plan-checks/ollama-crosscheck/`. `--concurrency
+1,4,16` runs several levels in one go.
+
+What it measures, per concurrency level:
+
+| Metric | How |
+|---|---|
+| Time to first token | First content chunk received minus request sent. Each client sends one priming request first, so connection setup is not counted |
+| Tokens per second, per stream | (Output tokens minus 1) over the time from first to last chunk |
+| Total throughput | All output tokens from all clients over the wall time of the run |
+| End-to-end latency | Last chunk minus request sent, at p50, p90 and p99 |
+
+What makes its numbers trustworthy:
+
+- **Token counts come from the server.** It asks for the usage chunk and uses that, because one stream chunk can
+  hold several tokens. Each result records which source was used.
+- **Equal work is checkable.** Every request's output token count and finish reason is saved, so a run where one
+  engine stopped early at end-of-sequence is visible, not hidden in an average.
+- **Warm-up is separate.** Warm-up requests are discarded and can come from their own prompt file, so a prefix
+  cache is not handed the measured prompts in advance.
+- **Every run is traceable.** One JSON file per run holds the raw timestamp of every chunk, a hash of the prompt
+  files, the git commit and whether the tree was clean.
+- **Failures are loud.** A dead endpoint or a run where every request failed exits non-zero.
+- **It was checked against an engine's own counter:** 127.5 tok/s per stream against Ollama's 129.5.
+
+`uv run --extra plot dyno plot <result dirs>` draws throughput and time to first token against concurrency, and
+the decode rate by position in the reply. The package also imports cleanly as a library (`from dyno import
+run_load, stream_chat, summarize`) and never imports `torch`.
+
+Its limit: the load is closed-loop (each client sends its next request when the last one finishes), so latency
+percentiles are optimistic compared with traffic that arrives at a fixed rate.
+
 ## How it got there
 
 The engine was built in six steps. Each adds one idea that production engines use, and each was benchmarked against
@@ -61,16 +111,29 @@ the GPU can read the model's 1 GB of weights. In the live server that step is 5.
 
 ```mermaid
 flowchart LR
-    C[Clients] -->|POST /v1/chat/completions| H[HTTP layer<br/>FastAPI, server-sent events]
-    H -->|job queue| S[Scheduler<br/>admit, prefill, step, evict]
-    S -->|one forward pass per step<br/>for every active request| M[Model runner<br/>weights, KV cache slots, CUDA graphs]
-    M -->|next token per request| S
-    S -->|per-request token queue| H
-    H -->|stream| C
+    client([Client])
+    subgraph loop [Event loop thread]
+        http[HTTP layer]
+    end
+    subgraph gpu [GPU thread]
+        direction LR
+        sched[Scheduler] <--> model[Model and KV cache]
+    end
+    client <-->|OpenAI API| http
+    http -->|requests| sched
+    sched -->|tokens| http
 ```
 
-The HTTP layer runs on an asyncio event loop. The scheduler and the model share one GPU thread, so one forward pass
-runs at a time and only that thread touches the cache.
+Two threads, with queues between them. The HTTP layer accepts requests and streams tokens back. The GPU thread owns
+the model and the cache, and repeats one loop:
+
+1. **Admit** waiting requests while there are free cache slots.
+2. **Prefill** the newcomers' prompts.
+3. **Step:** one forward pass produces the next token for every active request.
+4. **Emit** each token to its request's stream.
+5. **Evict** finished and cancelled requests, freeing their slots.
+
+Only one forward pass runs at a time, and nothing outside the GPU thread touches the cache.
 
 Three decode paths are kept side by side, so each can be measured against the last from the same commit:
 
@@ -115,19 +178,6 @@ Run the tests (13 to 25 minutes on this GPU; the model downloads on first use):
 ```bash
 uv run pytest -q
 ```
-
-## Measure any endpoint with dyno
-
-`dyno` works against any OpenAI-compatible streaming endpoint and needs only `httpx`.
-
-```bash
-uv run dyno run --base-url http://127.0.0.1:8000/v1 --model qwen2.5-0.5b --engine piston \
-  --concurrency 4 --warmup 3 --out results/scratch
-uv run --extra plot dyno plot results/scratch -o results/scratch/plots
-```
-
-It reports time to first token, tokens per second per stream, total throughput and p50/p90/p99 latency. Each run
-writes one JSON file with the raw per-request timings, the commit and whether the tree was clean.
 
 ## Reproduce the benchmarks
 
