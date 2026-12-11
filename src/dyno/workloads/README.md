@@ -1,5 +1,8 @@
 # dyno workloads
 
+All prompts here and in `../prompts.jsonl` were written for this project; the company and policy in the shared
+system turn are made up.
+
 Pass with `dyno run --prompts <file> --warmup-prompts <file>`. Warm-up and priming requests use the warm-up file;
 measured requests never do.
 

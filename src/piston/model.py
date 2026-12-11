@@ -1,8 +1,8 @@
 """Hand-written Qwen2 forward pass over the Hugging Face weights (Milestone 6).
 
-Why not call the HF model: its decode step issues about a thousand GPU kernels through Python, and on this machine
-every kernel launch costs the CPU 10 to 15 microseconds, so a step takes 24 ms whatever the batch size while the GPU
-idles (M5 finding F). A CUDA graph replays a recorded sequence of kernels from one launch, but only if every tensor
+Why not call the HF model: its decode step issues about 4,000 operations through Python, and on this machine each
+one that reaches the GPU costs the CPU 10 to 15 microseconds, so a step takes 24 ms whatever the batch size while
+the GPU idles (M5 finding F). A CUDA graph replays a recorded sequence of kernels from one launch, but only if every tensor
 keeps its shape and address between replays. HF's DynamicCache grows by one column per token, so it cannot be
 recorded. The forward here is written for fixed shapes instead:
 

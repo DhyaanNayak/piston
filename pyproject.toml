@@ -5,6 +5,11 @@ build-backend = "hatchling.build"
 [project]
 name = "piston"
 version = "0.1.0"
+description = "A hand-written mini LLM inference engine, and dyno, the load-test harness that measured it"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Dhyaan Nayak" }]
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.29.0",
@@ -18,7 +23,7 @@ piston = "piston.server:main"
 plot = [
     "matplotlib>=3.11.2",
 ]
-# The inference engine (src/piston). Kept out of the base install so that importing dyno, as lyrebird does,
+# The inference engine (src/piston). Kept out of the base install so that importing dyno as a library
 # does not pull in torch.
 engine = [
     "torch>=2.11.0",

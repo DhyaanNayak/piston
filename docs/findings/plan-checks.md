@@ -1,5 +1,6 @@
 # Build-plan checks run after Milestone 6 (2026-11-29)
 
+The build plan is the private planning document this project was built from; it is not in the repository.
 Five checks the build plan asked for that were skipped during the milestones or replaced by an easier one. All were
 run on 29 Nov on the final code. Raw output: `results/plan-checks/`. Scripts: `scripts/dtype_agreement.py`,
 `scripts/stall_probe.py`, `scripts/ollama_checks.py`, and `scripts/bench_engine.sh` for the benchmark.
@@ -8,7 +9,7 @@ run on 29 Nov on the final code. Raw output: `results/plan-checks/`. Scripts: `s
 
 | Check (plan) | Result | Changes an earlier claim? |
 |---|---|---|
-| Re-run in fp32 to separate a numeric tie from a logic bug (M4) | All seven decode paths are token-identical on all 20 prompts in fp32 | No. Confirms the near-tie rule |
+| Re-run in fp32 to separate a numeric tie from a logic bug (M4) | Six decode paths are token-identical to the naive loop on all 20 prompts in fp32 (the continuous scheduler was not run) | No. Confirms the near-tie rule |
 | Compare a reply with Ollama to check the chat template (M2) | Prompt token counts equal on 20 of 20 prompts; 15 replies identical | No |
 | Harness tok/s matches the engine's own figure (M1), on final code | dyno 127.5 tok/s per stream, Ollama 129.5 (1.5% apart) | No |
 | TTFT for a 50-token and a 1,500-token prompt (M3), through the server | 13 ms and 72 ms on the default scheduler | No. The original timed a bare forward pass |

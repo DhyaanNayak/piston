@@ -111,9 +111,14 @@ and kept the roughly one thousand launches the maths needs, so little changed.
 **Fix.** Stop paying per launch: record the step as a CUDA graph and replay it. The replayed step takes 4.6 to
 4.8 ms at batch 1.
 
-**Concept.** A launch-bound workload is priced in launches, not in operations or in arithmetic. 10 to 15 us per
-launch is high; native Linux is usually reported at a few microseconds. *Hypothesis, untested:* WSL2's GPU
-passthrough adds the difference.
+**Concept.** A launch-bound workload is priced in launches, not in operations or in arithmetic. *Hypothesis,
+untested:* WSL2's GPU passthrough makes a launch dearer here than on native Linux.
+
+**Correction, 2026-12-11.** `scripts/kernel_launch_cost.py` times a whole PyTorch call (Python, dispatcher and
+launch together), so 10 to 15 us is the CPU cost of issuing one small GPU operation, not of a raw CUDA launch, and
+it cannot be compared with launch figures quoted for native Linux. The number of launches in a step was never
+counted (`launch_events` is 0 in `results/m5/profile_decode_step.json`), so "about a thousand launches" is an
+estimate and does not by itself account for the 24 ms.
 
 ### B. `torch.compile` was worse than a hand-recorded graph
 
@@ -142,7 +147,8 @@ costs 5.5 ms against 4.65 ms at batch 4 because the weights are read once whatev
 **Concept.** *Memory-bandwidth-bound*: the limit is how fast bytes move from GPU memory to the arithmetic units,
 not how fast the arithmetic is. The lever is to read fewer bytes (quantised weights), which is out of scope here.
 vLLM's implied 4.1 ms per token at c1 shows this "floor" is not exact: piston's step still has about 1 ms that is
-not weight reading.
+not weight reading. 280 GB/s is also well under the 448 GB/s peak, so "mostly memory traffic" is the safer reading
+than "bound by memory bandwidth".
 
 ### D. Predicted 190 tok/s at c1, measured 163
 

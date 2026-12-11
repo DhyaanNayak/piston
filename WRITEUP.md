@@ -6,7 +6,7 @@ the plan's predictions were wrong, and how far the result is from llama.cpp and 
 
 ## Setup
 
-- **Hardware:** RTX 5060, 8 GB, Windows laptop, everything inside WSL2 Ubuntu.
+- **Hardware:** RTX 5060 Laptop GPU, 8 GB, Windows laptop, everything inside WSL2 Ubuntu.
 - **Model:** Qwen2.5-0.5B-Instruct at fp16 in every engine (an f16 GGUF for llama.cpp).
 - **Workloads:** *standard*, 20 short prompts of about 50 tokens; *shared prefix*, one 1037-token system prompt plus
   20 questions. Every request generates exactly 128 tokens at temperature 0.
@@ -104,7 +104,10 @@ poorly, and 7x behind vLLM everywhere.
 Issuing the step is 97% of the step, and the time does not change with batch size. By share of the profiled step:
 attention 50% (projections 20%, rotary, cache concatenation and scaled-dot-product 30%), RMSNorm 22%, MLP 12%,
 residual adds 8%, everything outside the decoder layers 8%. The arithmetic is nearly free; the cost is telling the
-GPU to do it, about a thousand kernel launches at 10 to 15 microseconds each on this machine.
+GPU to do it. Issuing one small GPU operation from PyTorch costs 10 to 15 microseconds of CPU on this machine, and
+one that launches nothing about 0.6. How many of the 4,087 operations launch a kernel was not counted (the profiler
+reports no launch events under WSL2), so the split of the 24 ms between Python, the dispatcher and the launches
+themselves is not known.
 
 ## Milestone 6: stop paying per launch
 
@@ -131,16 +134,19 @@ hand-recorded graph.
 
 - **Against Milestone 5:** 3.9x to 4.7x on the standard workload, 2.7x to 3.9x with the shared prefix.
 - **Against llama.cpp:** 1.25x at one user and 6.9x at 32 on the standard workload. With the shared prefix, one user
-  is a tie (138.9 against 138.0).
+  is a tie (138.9 against 138.0). llama.cpp ran with near-default flags (`-ngl 99 -np 32 -c 65536 --cache-ram 0`)
+  and was not tuned; Ollama's build of it was 30% faster at 32 in the Milestone 5 session, so this is a lower bound
+  for llama.cpp, and the one-user lead is close to run-to-run noise.
 - **Against vLLM:** the gap went from 7x to 1.5x to 1.8x (standard) and 1.8x to 2.1x (shared prefix).
 - **TTFT at one user:** 13 ms on short prompts, the lowest of the four. On the long shared-prefix prompts it is the
   highest (47 ms), because prefix hits and long prompts still prefill without a recording.
 
 ## The remaining gap
 
-After the graph, the step is bound by memory bandwidth: each step reads nearly all of the model's 1 GB of weights
-once (24 MLPs 2.24 ms, attention projections 0.77 ms, vocabulary projection and argmax 0.9 ms). Fusing operations
-no longer helps. What is left, in measured terms:
+After the graph, most of the step is memory traffic: each step reads nearly all of the model's 1 GB of weights
+once (24 MLPs 2.24 ms, attention projections 0.77 ms, vocabulary projection and argmax 0.9 ms), at about 280 GB/s
+against a 448 GB/s peak. That is not a hard floor, as vLLM's faster step shows, but fusing operations no longer
+helps. What is left, in measured terms:
 
 - about 1 ms per token at one user between the bare replay (4.6 to 4.8 ms) and the live step (5.88 ms): read-back,
   the per-token hand-off to the HTTP thread, Python;
@@ -153,7 +159,8 @@ not measured.
 ## What is still unexplained
 
 - Why the machine swings about 15% between slow and fast phases within half an hour.
-- Why a kernel launch costs 10 to 15 microseconds here. WSL2 is the guess; there is no native-Linux measurement.
+- Why issuing one GPU operation costs 10 to 15 microseconds of CPU here, and how much of that is the launch
+  itself. WSL2 is a guess; there is no native-Linux measurement.
 - Why Ollama's first baseline does not reproduce, and why llama.cpp gains so little from batching.
 - Why `torch.compile` stops at 7.1 ms.
 
@@ -167,9 +174,10 @@ not measured.
 
 ## Checks on the result
 
-Run after Milestone 6 ([docs/findings/plan-checks.md](docs/findings/plan-checks.md)): in fp32 all seven decode paths,
-including the hand-written forward and its graph replay, produce the same tokens as the naive loop and Hugging Face
-on all 20 prompts, so the fp16 differences are rounding. Prompt token counts match Ollama on 20 of 20 prompts. A
+Run after Milestone 6 ([docs/findings/plan-checks.md](docs/findings/plan-checks.md)): in fp32 six decode paths,
+including Hugging Face `generate` and the hand-written forward with and without its graph replay, produce the same
+tokens as the naive loop on all 20 prompts, so the fp16 differences are rounding. The continuous scheduler was not
+in that run. Prompt token counts match Ollama on 20 of 20 prompts. A
 1,500-token prompt arriving mid-stream stalls the running streams for about 70 ms, one prefill.
 
 Full detail, including every wrong hypothesis and tooling mistake, is in [docs/findings/](docs/findings/); every

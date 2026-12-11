@@ -54,8 +54,10 @@ Face on all 20 prompts (`docs/findings/plan-checks.md`). Re-run it after any cha
 
 - **Closed loop.** Each client sends its next request when the last one finishes, so a slow server also slows the
   arrivals and latency percentiles are optimistic (coordinated omission). An open-loop generator is not built.
-- **One model, one GPU, one OS layer.** Qwen2.5-0.5B on an RTX 5060 under WSL2. A kernel launch costs 10 to 15 us
-  here (M6 finding A); nothing was measured on native Linux.
+- **One model, one GPU, one OS layer.** Qwen2.5-0.5B on an RTX 5060 Laptop GPU under WSL2. Issuing one small GPU
+  operation from PyTorch costs 10 to 15 us of CPU here (M6 finding A); nothing was measured on native Linux.
+- **Greedy only, baselines untuned.** Every request is temperature 0. llama.cpp and vLLM ran with the flags in
+  `scripts/bench_engine.sh` and were not tuned further.
 - **Short runs.** 40 to 128 requests per run.
 
 ## Commit hashes in the result files

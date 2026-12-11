@@ -3,12 +3,14 @@
 A small LLM inference engine written by hand to learn what a serving engine does, and `dyno`, the load-test
 harness that measured every step of it.
 
-`transformers` supplies the weights and the tokenizer. Everything else is written here: the generation loop, the KV
-cache, sampling, a continuous-batching scheduler, a prefix cache and, in the last milestone, the forward pass
-itself, replayed as a CUDA graph.
+`transformers` supplies the weights, the tokenizer and the chat template. The generation loop, sampling, the
+continuous-batching scheduler, the prefix cache and the server are written here. Milestones 2 to 5 drive Hugging
+Face's forward pass and its cache object by hand. Milestone 6, the default, replaces both with a hand-written
+forward pass over a preallocated KV cache, replayed as a CUDA graph.
 
-One model (Qwen2.5-0.5B-Instruct, fp16) on one GPU (RTX 5060, 8 GB, under WSL2). On that setup piston is faster
-than llama.cpp at every load and within 1.5x to 1.8x of vLLM.
+One model (Qwen2.5-0.5B-Instruct, fp16) on one GPU (RTX 5060 Laptop, 8 GB, under WSL2), greedy decoding only. On
+that setup piston is within 1.5x to 1.8x of vLLM. Against llama.cpp run with near-default flags it is 2.2x to 6.9x
+faster at 4 to 32 concurrent requests and about level at one.
 
 ![Throughput against concurrency for piston, llama.cpp and vLLM](results/plots/readme/engines.png)
 
@@ -22,6 +24,11 @@ than llama.cpp at every load and within 1.5x to 1.8x of vLLM.
 128 output tokens per request, short prompts, mean of 3 runs. All four engines ran interleaved in one session from
 one commit; raw results are in `results/m6/standard/`. On a second workload with a 1,037-token shared system prompt
 the order is the same, except that piston and llama.cpp tie at one request (139 against 138).
+
+llama.cpp ran as `llama-server -ngl 99 -np 32 -c 65536 --cache-ram 0` and was not tuned further. In an earlier
+session Ollama, which wraps llama.cpp with different batch and attention flags, was 30% faster than this at 32
+concurrent requests, so read the llama.cpp row as a lower bound for that engine. The one-request lead on short
+prompts (1.25x here, 1.19x against llama.cpp's other sessions) is close to the run-to-run spread of 4 to 11%.
 
 ## dyno: a load tester for any OpenAI-compatible endpoint
 
@@ -86,7 +93,7 @@ the step before it.
 | 2 | Naive loop: re-run the whole sequence for every token | 35 tok/s at any load; requests queue |
 | 3 | KV cache | +12% on short prompts, 6x per step at 3,200 tokens |
 | 4 | Continuous batching | 12.7x at 16 concurrent requests, because a step costs the same at batch 1 and batch 16 |
-| 5 | Prefix cache | +20 to 34% throughput on a shared system prompt, and p90 time to first token from 1,535 ms to 257 ms |
+| 5 | Prefix cache, with batched prefill | +20 to 34% throughput on a shared system prompt (the cache alone gives +4 to 5%), and p90 time to first token from 1,535 ms to 257 ms |
 | 6 | Hand-written forward, replayed as a CUDA graph | 3.9x to 4.7x at every load |
 
 Milestones 2 to 5 in the chart come from one benchmark session and Milestone 6 from another; the Milestone 5 engine
@@ -95,8 +102,10 @@ measured 491 and 484 tok/s in the two.
 ## The finding that shaped the project
 
 A decode step on this model took about 24 ms whether it served 1 request or 32. The GPU was idle most of that time.
-The CPU needed 24 ms to *issue* the step: about a thousand small GPU kernel launches at 10 to 15 microseconds each.
-The engine was **launch-bound**, not compute-bound.
+The CPU needed 24 ms to *issue* the step: about 4,000 PyTorch operations, each paying Python and dispatcher cost,
+and the ones that launch a GPU kernel paying 10 to 15 microseconds of CPU apiece. The engine was bound by the CPU
+issuing work, not by compute. The notes call this **launch-bound**. How the 24 ms splits between Python, the
+dispatcher and the launches themselves was not measured: the profiler reports no launch events under WSL2.
 
 That explains why the KV cache barely helped on short prompts, why batching was nearly free, and why the fix in
 Milestone 6 worked: a CUDA graph records the launches once and replays them with a single call.
@@ -104,8 +113,12 @@ Milestone 6 worked: a CUDA graph records the launches once and replays them with
 ![Time for one decode step under each approach](results/plots/readme/decode_step.png)
 
 Writing a leaner forward pass with fewer operations hardly moved the step, because most operations launch nothing.
-`torch.compile` got part of the way. Recording the graph by hand got the rest, and left a step bound by how fast
-the GPU can read the model's 1 GB of weights. In the live server that step is 5.9 ms.
+`torch.compile` got part of the way. Recording the graph by hand got the rest, and left a step that mostly reads
+the model's 1 GB of weights once, at about 280 GB/s against the GPU's 448 GB/s peak. In the live server that step
+is 5.9 ms.
+
+The four bars in the chart are one-off timings of prototypes outside the server (`docs/measurements.md`), not
+recorded dyno runs. The 5.9 ms figure comes from the benchmarked server's own step log.
 
 ## How it works
 
@@ -153,8 +166,10 @@ subtly wrong. Two gates run in the test suite ([docs/benchmarking.md](docs/bench
 - **Golden file:** against tokens saved from the naive loop, a difference passes only where the top two logits are
   within 0.0625, which is an fp16 rounding tie.
 
-In fp32, where rounding ties do not flip, all seven decode paths produce identical tokens on all 20 test prompts
-([docs/findings/plan-checks.md](docs/findings/plan-checks.md)). The suite has 270 tests, including failure paths:
+In fp32, where rounding ties do not flip, six decode paths produce the same tokens as the naive loop on all 20
+test prompts: the KV-cache loop, Hugging Face `generate`, static batches of 4 and 16, and the hand-written forward
+with and without graphs ([docs/findings/plan-checks.md](docs/findings/plan-checks.md)). The continuous scheduler
+was not part of that check; it is covered by the strict gate. The suite has 270 tests, including failure paths:
 a worker error, a client disconnect, NaN logits and shutdown mid-request.
 
 ## Run it
@@ -224,6 +239,10 @@ one small non-performance fix; they were tested but not re-benchmarked.
 | [docs/measurements.md](docs/measurements.md) | Every number with its date and command |
 | [docs/benchmarking.md](docs/benchmarking.md) | The benchmark protocol and the correctness policy |
 
+## Licence
+
+MIT, see [LICENSE](LICENSE). The workload prompts under `src/dyno/` were written for this project.
+
 ## Limits
 
 - One model family (Qwen2-style) at fp16. No quantisation, no multi-GPU, no custom kernels.
@@ -232,6 +251,12 @@ one small non-performance fix; they were tested but not re-benchmarked.
 - Long prompts are not chunked: a 1,500-token prompt arriving mid-stream pauses the running streams for about
   70 ms.
 - Latency is measured closed-loop, so percentiles are optimistic compared with real traffic.
-- Everything was measured under WSL2 on one laptop GPU. A kernel launch costs 10 to 15 microseconds here; on native
-  Linux the gap between the milestones would probably be smaller.
+- Everything was measured under WSL2 on one laptop GPU. Issuing one small GPU operation from PyTorch costs 10 to
+  15 microseconds of CPU here. Nothing was measured on native Linux, so how much of the Milestone 6 gain carries
+  over to it is unknown.
+- Every benchmark is greedy. A sampled request leaves the in-graph argmax path and costs a sort over the
+  vocabulary per token; that was not benchmarked.
+- llama.cpp and vLLM ran with the flags in `scripts/bench_engine.sh` and were not tuned.
+- A benchmark run is 40 to 128 requests, 3 runs per level, and the clients start together, so load arrives in
+  waves. The numbers are for bursts, not for steady traffic.
 - vLLM is still 1.5x to 2.1x faster at every load. Where the rest of the gap comes from is in the write-up.
