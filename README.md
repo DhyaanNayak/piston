@@ -9,8 +9,9 @@ Face's forward pass and its cache object by hand. Milestone 6, the default, repl
 forward pass over a preallocated KV cache, replayed as a CUDA graph.
 
 One model (Qwen2.5-0.5B-Instruct, fp16) on one GPU (RTX 5060 Laptop, 8 GB, under WSL2), greedy decoding only. On
-that setup piston is within 1.5x to 1.8x of vLLM. Against llama.cpp run with near-default flags it is 2.2x to 6.9x
-faster at 4 to 32 concurrent requests and about level at one.
+that setup vLLM is 1.5x to 1.8x faster than piston on short prompts and 1.8x to 2.1x faster with a long shared
+system prompt. Against llama.cpp run with near-default flags piston is 2.2x to 6.9x faster at 4 to 32 concurrent
+requests and about level at one.
 
 ![Throughput against concurrency for piston, llama.cpp and vLLM](results/plots/readme/engines.png)
 
