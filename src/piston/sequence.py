@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .sampling import SamplingParams
+from .params import SamplingParams
 
 if TYPE_CHECKING:
     from transformers.cache_utils import DynamicCache

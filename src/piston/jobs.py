@@ -9,7 +9,7 @@ import asyncio
 import threading
 from dataclasses import dataclass, field
 
-from .sampling import SamplingParams
+from .params import SamplingParams
 
 
 @dataclass

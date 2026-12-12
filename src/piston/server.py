@@ -26,7 +26,7 @@ from starlette.background import BackgroundTask
 
 from .jobs import Encoded, Job, post
 from .prefix_cache import DEFAULT_PREFIX_CACHE_TOKENS
-from .sampling import SEED_LIMIT, TEMPERATURE_MAX, TOP_P_MAX, SamplingParams
+from .params import SEED_LIMIT, TEMPERATURE_MAX, TOP_P_MAX, SamplingParams
 from .sequence import Sequence
 
 DEFAULT_MAX_TOKENS = 256

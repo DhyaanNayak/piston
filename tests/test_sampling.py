@@ -1,4 +1,4 @@
-"""Sampling unit tests: CPU only, no model."""
+"""Sampling unit tests: CPU only, no model. Parameter validation, which needs no torch, is in test_sampling_params.py."""
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -68,11 +68,3 @@ def test_temperature_sharpens_and_flattens():
     assert set(low) == {0}
     high = draws(logits, SamplingParams(temperature=2.0, seed=0), n=200)
     assert len(set(high)) == 3
-
-
-@pytest.mark.parametrize(
-    "kw", [{"temperature": -0.1}, {"temperature": 2.5}, {"top_p": 0.0}, {"top_p": 1.5}, {"top_p": -1.0}]
-)
-def test_invalid_params_raise(kw):
-    with pytest.raises(ValueError):
-        SamplingParams(**kw)
