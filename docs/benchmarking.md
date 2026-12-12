@@ -62,8 +62,9 @@ Face on all 20 prompts (`docs/findings/plan-checks.md`). Re-run it after any cha
 
 ## Commit hashes in the result files
 
-The history was rewritten once, on 2026-11-29, after all the runs below (commit messages were edited; no code or
-result changed). Each result file records the hash its run was made from, in `git_commit` and sometimes in the
+The history was rewritten on 2026-11-29, after all the runs below (commit messages were edited; no code or
+result changed), and again on 2026-12-13 (a home-directory path in superseded scripts and one commit's
+author email were replaced; no code or result changed). Each result file records the hash its run was made from, in `git_commit` and sometimes in the
 engine label (`piston-m5@f55bd1c`). Those are the old hashes. The docs use the new ones, so where a doc says a result file records a commit, the file
 holds the hash in the left column.
 
@@ -72,13 +73,13 @@ holds the hash in the left column.
 | `08bb50d` | `40d0bf5` | 18 | dyno: result files under results/ do not mark a run as dirty |
 | `f7386ed` | `c6a76af` | 9 | Add piston Milestone 2: naive generation loop behind a streaming endpoint |
 | `a28975a` | `83f831e` | 9 | Add piston Milestone 3: KV cache decode and sampling |
-| `be9119b` | `d77ac75` | 3 | Add Milestone 3 findings, measurements and the benchmark script |
-| `683d755` | `9f8d90d` | 6 | Keep only last-position logits; move Sequence to piston/sequence.py |
-| `43f33cd` | `d755783` | 9 | Record c1 re-bench after finding H and the machine-drift finding |
-| `2531cb1` | `cd82813` | 9 | Add piston Milestone 4: static and continuous batching |
-| `d726906` | `31c8b64` | 9 | Record Milestone 4 benchmark and findings |
-| `56bcba7` | `b70bb2d` | 9 | Fix M4 follow-ups: batched admission, token gaps, queue backpressure |
-| `f55bd1c` | `27df557` | 114 | Add piston Milestone 5: prefix caching, and a bench script for all engines |
-| `3399b55` | `be20f1e` | 42 | Record Milestone 5 benchmark, comparison with llama.cpp and vLLM, and findings |
-| `b9086f3` | `df75782` | 96 | Add piston Milestone 6: hand-written forward, slot cache and CUDA-graph replay |
-| `8fd947e` | `22061a1` | 25 | Add scripts for the build-plan checks that were never run |
+| `be9119b` | `c8d0959` | 3 | Add Milestone 3 findings, measurements and the benchmark script |
+| `683d755` | `3089143` | 6 | Keep only last-position logits; move Sequence to piston/sequence.py |
+| `43f33cd` | `c542f55` | 9 | Record c1 re-bench after finding H and the machine-drift finding |
+| `2531cb1` | `8d92ae4` | 9 | Add piston Milestone 4: static and continuous batching |
+| `d726906` | `aa74554` | 9 | Record Milestone 4 benchmark and findings |
+| `56bcba7` | `2a4ffa1` | 9 | Fix M4 follow-ups: batched admission, token gaps, queue backpressure |
+| `f55bd1c` | `8452c1f` | 114 | Add piston Milestone 5: prefix caching, and a bench script for all engines |
+| `3399b55` | `405999f` | 42 | Record Milestone 5 benchmark, comparison with llama.cpp and vLLM, and findings |
+| `b9086f3` | `5a1bca2` | 96 | Add piston Milestone 6: hand-written forward, slot cache and CUDA-graph replay |
+| `8fd947e` | `e649b0b` | 25 | Add scripts for the build-plan checks that were never run |

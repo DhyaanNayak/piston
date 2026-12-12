@@ -262,7 +262,7 @@ the 32k limit the server accepts (about 9.3 GB of logits), would not fit in 8 GB
 **Fix.** `LOGITS_TO_KEEP = 1` in `runner.py`, passed on every forward in both modes. Greedy outputs did not change:
 the naive loop still matches the golden file exactly, both strict checks pass, and KV against golden shows the same 4
 near-ties. Test `test_every_forward_keeps_only_last_position_logits` records the logits shape of every pass;
-setting the constant to 0 (keep all) makes both cases fail. Re-benchmark at c1 (9f8d90d): 36.6 tok/s, TTFT p50 0.031 to 0.033 s, the same within noise as the pre-fix commit. At 40 to 55-token prompts the saving is about 1 ms of prefill, so the fix is about memory and long prompts, not this benchmark. See finding I for how that baseline was obtained.
+setting the constant to 0 (keep all) makes both cases fail. Re-benchmark at c1 (3089143): 36.6 tok/s, TTFT p50 0.031 to 0.033 s, the same within noise as the pre-fix commit. At 40 to 55-token prompts the saving is about 1 ms of prefill, so the fix is about memory and long prompts, not this benchmark. See finding I for how that baseline was obtained.
 
 **Concept.** The *LM head* turns the final hidden state into one score per vocabulary token. It is one of the
 largest matrices in a small model (136M of Qwen 0.5B's 494M parameters, tied with the input embedding), and only the
@@ -273,17 +273,17 @@ position's logits.
 
 **Expected.** The c1 re-bench after H would match M3 (34.9 tok/s) or beat it slightly.
 
-**What happened.** First three runs on 9f8d90d: 32.6 / 30.7 / 32.1 tok/s, and the in-engine decode step median rose
+**What happened.** First three runs on 3089143: 32.6 / 30.7 / 32.1 tok/s, and the in-engine decode step median rose
 to 31 to 33 ms (28.8 in the M3 live check). The decode path's only change is a no-op slice, so this looked wrong. An
 interleaved A/B in one process (alternating with and without `logits_to_keep`, 60 rounds) put the code's effect on
-decode at +0.19 ms, under 1%. The pre-fix commit d77ac75, benchmarked straight after, gave 31.4, then 36.7, 36.9:
-slow, then fast. 9f8d90d again: 36.0 / 36.6 / 37.3. Decode step medians tracked tok/s in every run (32.7 ms at
+decode at +0.19 ms, under 1%. The pre-fix commit c8d0959, benchmarked straight after, gave 31.4, then 36.7, 36.9:
+slow, then fast. 3089143 again: 36.0 / 36.6 / 37.3. Decode step medians tracked tok/s in every run (32.7 ms at
 31.4 tok/s, 25.6 ms at 37.3).
 
 **Cause.** Not identified. The same code moved 15% with nothing changed in the repo. Candidates: laptop power or
 thermal state, GPU clock policy under WSL2, other Windows load. Afterwards the GPU sat at P8 idle, 63 C, on AC power.
 
-**What we did.** The M4 baseline at c1 is the last set (36.6 tok/s, 3.6% spread), measured minutes after d77ac75's
+**What we did.** The M4 baseline at c1 is the last set (36.6 tok/s, 3.6% spread), measured minutes after c8d0959's
 matching fast-phase runs. The slow-phase runs are kept in `results/m3-drift/`, not in the baseline directory.
 
 **Lesson.** A between-commit comparison is only fair if the machine is in the same state for both. When a change
@@ -316,5 +316,5 @@ commits in the same session.
 - Measure against `results/piston-m3h/` at c1 (36.6 tok/s, after finding H) and `results/piston-m3/` at c4/c16, one
   `dyno run --concurrency <c>` per level, server restarted every run. Given finding I, re-run the M3 commit in the same
   session as M4 before claiming a speed-up.
-- Done before M4 (9f8d90d): `Sequence` lives in `piston/sequence.py` with `cache: DynamicCache | None`; every forward
+- Done before M4 (3089143): `Sequence` lives in `piston/sequence.py` with `cache: DynamicCache | None`; every forward
   passes `logits_to_keep=1` (finding H). Batched prefill must keep doing so.
