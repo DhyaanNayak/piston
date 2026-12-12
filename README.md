@@ -246,6 +246,15 @@ one small non-performance fix; they were tested but not re-benchmarked.
 | [docs/measurements.md](docs/measurements.md) | Every number with its date and command |
 | [docs/benchmarking.md](docs/benchmarking.md) | The benchmark protocol and the correctness policy |
 
+## How this was built
+
+I built this with Claude Code. I chose the project, set the build plan (six milestones, each with an exit check) and
+decided what to keep after each one. Claude Code agents wrote the code, the tests and the first drafts of the
+documents, and review agents checked each milestone: the "architecture-reviewer" and "perf reviewer" notes in
+`docs/findings/` come from those reviews, and "the plan" there is my build plan, which is not in this repository. I
+read the code and checked the numbers and findings before accepting them. Every benchmark ran on my own laptop. The
+six milestones were built on 27 and 28 November 2026.
+
 ## Licence
 
 MIT, see [LICENSE](LICENSE). The workload prompts under `src/dyno/` were written for this project.
