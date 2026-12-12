@@ -905,7 +905,7 @@ def test_scheduler_refuses_an_over_slot_job_and_runs_one_that_exactly_fills_a_sl
     assert [k for k, _ in refused] == ["error"]  # no "start": it never became a row
     assert f"exceeds one cache slot of {slot} tokens" in str(refused[0][1])
     assert terminals(full) == ["done"] and full[-1][1] == "length" and len(tokens(full)) == room
-    assert max(l for _, lengths in spy.steps for l in lengths) == slot - 2  # the last cached position
+    assert max(n for _, lengths in spy.steps for n in lengths) == slot - 2  # the last cached position
     assert_near_hf(runner, full_job, full)
 
 
@@ -1180,7 +1180,7 @@ def test_batched_decode_equals_eager_strictly_and_alone_within_near_ties(runner,
     assert outs["graph_moves"] > 0  # rows left from the middle: the last row was moved into the gap
     if name == "batch_of_8_staggered":
         assert 4 in sizes and 5 in sizes  # the batch grew through the 4 -> 5 bucket boundary
-        assert any(l >= 256 for st in spy.steps for l in st[1])  # positions beyond the first window were decoded
+        assert any(pos >= 256 for st in spy.steps for pos in st[1])  # positions beyond the first window were decoded
     for (prompt, n, _), got in zip(plan, outs["graph"]):
         d = Driver(runner, graph)
         (alone,) = d.run([(prompt, n, 0)])

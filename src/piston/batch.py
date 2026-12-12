@@ -132,7 +132,8 @@ def generate_static(runner: Runner, seqs: list[Sequence]) -> Iterator[list[int |
                     logits, cache = prefill_batch(runner, ids, mask)
                     del ids
                 else:
-                    logits, mask = decode_batch(runner, tokens, mask, cache)
+                    # tokens was bound by choose_tokens on step 0; ruff cannot see the loop-carried binding
+                    logits, mask = decode_batch(runner, tokens, mask, cache)  # noqa: F821
                 tokens = choose_tokens(logits, seqs, generators)
                 if None in tokens:  # a static batch has no way to drop one row
                     raise FloatingPointError(NONFINITE_MESSAGE)

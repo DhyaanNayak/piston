@@ -131,15 +131,15 @@ def test_finished_row_yields_none_and_stops(runner):
     capped = {**long_, "max_tokens": 5}
     seqs = make_seqs(runner, [short, long_, capped])
     steps = run_static(runner, seqs)
-    s, l, c = seqs
+    s, long_seq, c = seqs
     assert s.finish_reason == "stop" and len(s.output_ids) < 10
     assert all(step[0] is None for step in steps[len(s.output_ids) :])
     assert [step[0] for step in steps[: len(s.output_ids)]] == s.output_ids
-    assert l.finish_reason == "length" and len(l.output_ids) == 40 and len(steps) == 40
+    assert long_seq.finish_reason == "length" and len(long_seq.output_ids) == 40 and len(steps) == 40
     assert c.finish_reason == "length" and len(c.output_ids) == 5
     assert all(step[2] is None for step in steps[5:])
     assert len(s.decode_step_s) == len(s.output_ids)  # live through the step that chose EOS, not after
-    assert len(l.decode_step_s) == 39 and len(c.decode_step_s) == 4
+    assert len(long_seq.decode_step_s) == 39 and len(c.decode_step_s) == 4
     assert s.prefill_s is not None
 
 

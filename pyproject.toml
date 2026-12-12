@@ -39,6 +39,20 @@ packages = ["src/dyno", "src/piston"]
 testpaths = ["tests"]
 markers = ["gpu: needs torch, CUDA and the cached model; skipped when unavailable"]
 
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+# scripts/ holds one-off measurement scripts written in a compact one-liner style; CI lints src/ and tests/ only.
+extend-exclude = ["scripts"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]  # ruff's defaults, stated so a user-level ruff config cannot change what CI checks
+
+[tool.ruff.lint.per-file-ignores]
+# Fixtures are shared by importing them from other test modules; pytest needs the import and the same-named
+# parameter, which ruff reads as a redefinition.
+"tests/*" = ["F811"]
+
 [[tool.uv.index]]
 name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"
@@ -51,4 +65,5 @@ torch = { index = "pytorch-cu128" }
 dev = [
     "matplotlib>=3.11.2",
     "pytest>=9.2.0",
+    "ruff>=0.17.7",
 ]

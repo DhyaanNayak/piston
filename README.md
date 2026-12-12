@@ -1,5 +1,7 @@
 # piston
 
+[![tests](https://github.com/DhyaanNayak/piston/actions/workflows/tests.yml/badge.svg)](https://github.com/DhyaanNayak/piston/actions/workflows/tests.yml)
+
 A small LLM inference engine written by hand to learn what a serving engine does, and `dyno`, the load-test
 harness that measured every step of it.
 
@@ -170,7 +172,7 @@ subtly wrong. Two gates run in the test suite ([docs/benchmarking.md](docs/bench
 In fp32, where rounding ties do not flip, six decode paths produce the same tokens as the naive loop on all 20
 test prompts: the KV-cache loop, Hugging Face `generate`, static batches of 4 and 16, and the hand-written forward
 with and without graphs ([docs/findings/plan-checks.md](docs/findings/plan-checks.md)). The continuous scheduler
-was not part of that check; it is covered by the strict gate. The suite has 270 tests, including failure paths:
+was not part of that check; it is covered by the strict gate. The suite has 275 tests, including failure paths:
 a worker error, a client disconnect, NaN logits and shutdown mid-request.
 
 ## Run it
@@ -194,6 +196,10 @@ Run the tests (13 to 25 minutes on this GPU; the model downloads on first use):
 ```bash
 uv run pytest -q
 ```
+
+Without the `engine` extra, `uv sync && uv run pytest -q` runs the 60 tests that need no torch or GPU (dyno, the
+prefix store's bookkeeping, request validation, and that the server-side modules import without torch) on any
+machine and skips the rest; CI runs that subset and `ruff check` on every push. The full suite needs the GPU.
 
 ## Reproduce the benchmarks
 
@@ -232,7 +238,7 @@ one small non-performance fix; they were tested but not re-benchmarked.
 |---|---|
 | `src/piston/` | The engine. `model.py`, `slots.py`, `graph_scheduler.py` are the Milestone 6 path; `scheduler.py`, `batch.py`, `prefix_cache.py` the Milestone 4 and 5 path; `runner.py` the serial loops |
 | `src/dyno/` | The harness. Never imports `piston` or `torch` |
-| `tests/` | 270 tests and the golden file |
+| `tests/` | 275 tests and the golden file |
 | `scripts/` | The benchmark runner and the small scripts behind individual measurements |
 | `results/` | Raw JSON for every recorded run, and the plots |
 | [WRITEUP.md](WRITEUP.md) | The whole story in about 1,800 words |

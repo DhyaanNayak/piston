@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # torch-free at import: the server reads the default budget without loading torch
-    import torch
     from transformers.cache_utils import DynamicCache
 
 # 12 KiB per token for Qwen2.5-0.5B fp16 (see scheduler.DEFAULT_MAX_CACHE_TOKENS): ~192 MiB. Outside the
@@ -145,9 +144,9 @@ class PrefixStore:
             return
         try:
             layers = [
-                (l.keys[row : row + 1, :, start : start + prefix_len].clone(),
-                 l.values[row : row + 1, :, start : start + prefix_len].clone())
-                for l in cache.layers
+                (layer.keys[row : row + 1, :, start : start + prefix_len].clone(),
+                 layer.values[row : row + 1, :, start : start + prefix_len].clone())
+                for layer in cache.layers
             ]
             self.put(ids[:prefix_len], layers)
         except Exception as e:

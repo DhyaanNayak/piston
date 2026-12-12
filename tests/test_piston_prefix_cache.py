@@ -360,8 +360,6 @@ def test_prefix_longer_than_budget_is_not_stored(runner, stores):
 
 def test_hit_matches_hf_generate_from_a_copied_prefix_cache(runner, stores, forwards):
     """Strict: batch 1, same maths as HF: prefill the prefix into a DynamicCache, then generate the rest on a copy."""
-    from transformers.cache_utils import DynamicCache
-
     encs = [chat(runner, SYS_A, u) for u in USERS[:3]]
     assert encs[0][1] >= 300
     prefix = encs[0][0][: encs[0][1]]
