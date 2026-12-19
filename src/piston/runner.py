@@ -13,6 +13,7 @@ from .sampling import sample
 from .sequence import Sequence
 
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+DEFAULT_REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 REPLACEMENT_CHAR = "�"
 MODES = ("kv", "naive")
 # Only the last position's logits pick the next token. Without this the model projects EVERY prompt position onto
@@ -76,9 +77,12 @@ class Runner:
         self.mode = mode
         self.model_id = model_id
         self.device = device
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        self.model_revision = DEFAULT_REVISION if model_id == DEFAULT_MODEL else None
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id, revision=self.model_revision)
         self.tokenizer_lock = threading.Lock()  # encode runs on pool threads, decode on the event loop
-        self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype).to(device)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_id, dtype=dtype, revision=self.model_revision
+        ).to(device)
         self.model.eval()
         self.max_context: int = self.model.config.max_position_embeddings
         eos = self.model.generation_config.eos_token_id

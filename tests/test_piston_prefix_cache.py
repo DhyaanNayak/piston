@@ -138,10 +138,10 @@ def test_build_past_never_aliases_the_store(n):
 
 @pytest.fixture(scope="module")
 def cpu_runner():
-    from piston.runner import DEFAULT_MODEL, Runner
+    from piston.runner import DEFAULT_MODEL, DEFAULT_REVISION, Runner
 
     r = Runner.__new__(Runner)  # skip the model load
-    r.tokenizer = transformers.AutoTokenizer.from_pretrained(DEFAULT_MODEL)
+    r.tokenizer = transformers.AutoTokenizer.from_pretrained(DEFAULT_MODEL, revision=DEFAULT_REVISION)
     r.tokenizer_lock = threading.Lock()
     return r
 

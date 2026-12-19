@@ -7,12 +7,12 @@ import pytest
 pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from piston.runner import DEFAULT_MODEL, Runner  # noqa: E402
+from piston.runner import DEFAULT_MODEL, DEFAULT_REVISION, Runner  # noqa: E402
 
 
 def test_encode_and_decode_from_many_threads_do_not_collide():
     runner = Runner.__new__(Runner)  # skip the model load: encode/detokenizer touch only the tokenizer and its lock
-    runner.tokenizer = transformers.AutoTokenizer.from_pretrained(DEFAULT_MODEL)
+    runner.tokenizer = transformers.AutoTokenizer.from_pretrained(DEFAULT_MODEL, revision=DEFAULT_REVISION)
     runner.tokenizer_lock = threading.Lock()
     messages = [{"role": "user", "content": "Tell me about tokenizers. " * 50}]
     ids = runner.tokenizer.encode("The quick brown fox jumps over the lazy dog. " * 40)

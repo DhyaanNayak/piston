@@ -20,8 +20,9 @@ case $WORKLOAD in
   shared_prefix) PROMPTS=(--prompts src/dyno/workloads/shared_prefix.jsonl --warmup-prompts src/dyno/workloads/shared_prefix_warmup.jsonl) ;;
   *) echo "unknown WORKLOAD $WORKLOAD"; exit 2 ;;
 esac
+metadata=()
 case $ENGINE in
-  piston) PORT=8000; MODEL=qwen2.5-0.5b; WAIT=120 ;;
+  piston) metadata=(--record-revision); PORT=8000; MODEL=qwen2.5-0.5b; WAIT=120 ;;
   vllm) PORT=8001; MODEL=$HF_MODEL; WAIT=600 ;;
   llamacpp) PORT=8002; MODEL=qwen2.5-0.5b; WAIT=120 ;;
   *) echo "unknown ENGINE $ENGINE"; exit 2 ;;
@@ -64,7 +65,7 @@ for run in $(seq 1 "$RUNS"); do for c in $LEVELS; do
   for _ in $(seq 1 $WAIT); do up && break; kill -0 $pid 2>/dev/null || break; sleep 1; done
   if ! kill -0 $pid 2>/dev/null || ! up; then echo "ABORT: server not up c$c r$run"; tail -3 "$log"; exit 1; fi
   echo "== $LABEL $WORKLOAD c$c r$run pid $pid"
-  .venv/bin/dyno run --base-url http://127.0.0.1:$PORT/v1 --model $MODEL --engine "$LABEL" --concurrency "$c" \
+  .venv/bin/dyno run "${metadata[@]}" --base-url http://127.0.0.1:$PORT/v1 --model $MODEL --engine "$LABEL" --concurrency "$c" \
     --warmup 3 --timeout 600 "${PROMPTS[@]}" --out "$OUT" 2>&1 | tee "$LOGS/dyno_c${c}_r${run}.log" | tail -3
   status=$?
   cleanup

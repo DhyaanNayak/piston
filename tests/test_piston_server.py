@@ -131,7 +131,10 @@ def test_non_stream_response():
 
 
 def test_models():
-    with TestClient(create_app(FakeRunner(), scheduler="serial")) as client:
+    runner = FakeRunner()
+    runner.model_revision = "test-revision"
+    with TestClient(create_app(runner, scheduler="serial")) as client:
+        assert client.get("/v1/models").json()["data"][0]["revision"] == runner.model_revision
         assert client.get("/v1/models").json()["data"][0]["id"] == "fake"
 
 

@@ -243,7 +243,10 @@ def create_app(
     async def models():
         if worker is None or not worker.is_alive() or (ready is not None and not ready.is_set()):
             return JSONResponse({"error": {"message": "GPU worker unavailable"}}, status_code=503)
-        return {"object": "list", "data": [{"id": runner.model_id, "object": "model", "owned_by": "piston"}]}
+        model = {"id": runner.model_id, "object": "model", "owned_by": "piston"}
+        if revision := getattr(runner, "model_revision", None):
+            model["revision"] = revision
+        return {"object": "list", "data": [model]}
 
     @app.post("/v1/chat/completions")
     async def chat(req: ChatRequest, request: Request):

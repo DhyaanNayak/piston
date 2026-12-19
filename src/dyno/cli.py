@@ -51,6 +51,16 @@ def _cmd_run(a: argparse.Namespace) -> int:
     }
     out = a.out or Path(DEFAULT_OUT_ROOT) / a.engine
     info = collect_git_info()  # once, so result files written by earlier levels cannot flip dirty
+    revision = None
+    if a.record_revision:
+        import httpx
+
+        response = httpx.get(f"{a.base_url.rstrip('/')}/models", timeout=10.0)
+        response.raise_for_status()
+        models = response.json()["data"]
+        if len(models) != 1:
+            raise ValueError("--record-revision requires a single-model server")
+        revision = models[0].get("revision")
     failed = False
     print(HEADER)
     for i, c in enumerate(levels):
@@ -64,6 +74,8 @@ def _cmd_run(a: argparse.Namespace) -> int:
                 warmup_prompts=warmup_prompts, prompt_files=prompt_files,
             )
         )
+        if a.record_revision:
+            run["model_revision"] = revision
         write_run(run, out)
         print(_row(run), flush=True)
         n_ok, n_err = run["summary"]["n_ok"], run["summary"]["n_errors"]
@@ -95,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--base-url", required=True)
     r.add_argument("--model", required=True)
     r.add_argument("--engine", required=True)
+    r.add_argument("--record-revision", action="store_true", help="read the revision from a local single-model server")
     r.add_argument("--concurrency", default=DEFAULT_CONCURRENCY)
     r.add_argument("--requests", type=int, default=None, help="per level; default max(40, 4*concurrency)")
     r.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
