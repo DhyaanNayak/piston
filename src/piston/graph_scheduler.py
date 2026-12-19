@@ -271,9 +271,9 @@ def run_graph_scheduler(
 ) -> None:
     """GPU thread: the slot-based continuous batching loop. A None job is the shutdown signal.
 
-    Start-up allocates the slots and records the CUDA graphs; if that fails, every job gets an error until shutdown
-    (the thread must keep answering, or requests would hang). `ready` is set once start-up has ended either way, so
-    the server can hold requests back until then. Each turn: take new jobs (block when idle), prefill
+    Only signal readiness after allocating slots and recording graphs. On failure the server sees the worker
+    exit before readiness. Standalone callers without a readiness gate may already have queued work, so keep
+    answering those jobs with an error until shutdown. Each turn: take new jobs (block when idle), prefill
     the admitted newcomers into free slots, run one decode step for all rows, free the slots of rows that are done.
     A failed turn fails every row in the batch and every newcomer, zeroes the slots (a forward that raised half-way
     may have written anything) and the loop carries on empty. However the loop ends, every job it still holds gets
@@ -295,7 +295,7 @@ def run_graph_scheduler(
                 traceback.clear_frames(e.__traceback__)
                 stopping = True  # the jobs below get a clear message, not "internal error"
                 if ready is not None:
-                    ready.set()
+                    return  # lifespan checks for a dead worker before serving
                 while (job := jobs.get()) is not None:
                     _fail_job(job, RuntimeError(START_FAILED_MESSAGE))
                 return
@@ -319,8 +319,6 @@ def run_graph_scheduler(
                     pending.clear()
                     engine.reset()
     finally:
-        if ready is not None:
-            ready.set()  # whatever happened, nobody may wait on start-up for ever
         stop = RuntimeError(SHUTDOWN_MESSAGE if stopping else CRASH_MESSAGE)
         for row in live.rows + pending:
             _fail_row(row, stop)

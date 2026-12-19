@@ -395,6 +395,7 @@ def test_server_waits_for_the_engine_and_answers_503_once_the_gpu_thread_is_dead
         app_jobs_poke.put(object())
         worker.join(5)
         assert not worker.is_alive()
+        assert client.get("/v1/models").status_code == 503
         r = client.post("/v1/chat/completions", json={**BODY, "max_tokens": 4})
         assert r.status_code == 503 and "GPU worker has stopped" in r.json()["error"]["message"]
 

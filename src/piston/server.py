@@ -193,15 +193,17 @@ def create_app(
         nonlocal worker
         worker = thread = threading.Thread(target=target, args=args, name="gpu-worker", daemon=True)
         thread.start()
-        if ready is not None:  # do not accept requests while the engine is still recording its graphs
-            while not await asyncio.to_thread(ready.wait, 0.5):
-                if not thread.is_alive():
-                    break
-        yield
-        jobs.put(None)
-        thread.join(timeout=SHUTDOWN_JOIN_SECONDS)
-        if thread.is_alive():
-            logger.error("GPU thread still running %.0f s after shutdown; exiting without it", SHUTDOWN_JOIN_SECONDS)
+        try:
+            if ready is not None:
+                while not await asyncio.to_thread(ready.wait, 0.1):
+                    if not thread.is_alive():
+                        raise RuntimeError("GPU worker failed to start. See the engine log for details.")
+            yield
+        finally:
+            jobs.put(None)
+            thread.join(timeout=SHUTDOWN_JOIN_SECONDS)
+            if thread.is_alive():
+                logger.error("GPU thread still running %.0f s after shutdown", SHUTDOWN_JOIN_SECONDS)
 
     app = FastAPI(lifespan=lifespan)
 
@@ -238,7 +240,9 @@ def create_app(
         return {"error": {"message": str(e) or type(e).__name__, "type": "server_error"}}
 
     @app.get("/v1/models")
-    async def models() -> dict:
+    async def models():
+        if worker is None or not worker.is_alive() or (ready is not None and not ready.is_set()):
+            return JSONResponse({"error": {"message": "GPU worker unavailable"}}, status_code=503)
         return {"object": "list", "data": [{"id": runner.model_id, "object": "model", "owned_by": "piston"}]}
 
     @app.post("/v1/chat/completions")
