@@ -1,0 +1,36 @@
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: uv run --frozen ruff check
+      - run: uv run --frozen python -m pytest -q
+  startup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Exercise server startup with CPU PyTorch
+        env:
+          PYTHONPATH: src
+          HF_HUB_OFFLINE: "1"
+        run: >
+          uv run --no-project --python 3.12 --with pytest --with fastapi --with uvicorn --with httpx
+          --with transformers --with torch --index https://download.pytorch.org/whl/cpu
+          python -m pytest -q tests/test_graph_startup.py tests/test_model_revision.py tests/test_piston_server.py
+  measurements:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/m6_summary.py
+      - run: shellcheck scripts/bench_engine.sh tests/bench_failure.sh
+      - run: bash tests/bench_failure.sh
