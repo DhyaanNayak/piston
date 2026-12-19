@@ -175,7 +175,7 @@ not measured.
 ## Checks on the result
 
 Run after Milestone 6 ([docs/findings/plan-checks.md](docs/findings/plan-checks.md)): in fp32 six decode paths,
-including Hugging Face `generate` and the hand-written forward with and without its graph replay, produce the same
+including Hugging Face `generate` and the custom forward with and without its graph replay, produce the same
 tokens as the naive loop on all 20 prompts, so the fp16 differences are rounding. The continuous scheduler was not
 in that run. Prompt token counts match Ollama on 20 of 20 prompts. A
 1,500-token prompt arriving mid-stream stalls the running streams for about 70 ms, one prefill.

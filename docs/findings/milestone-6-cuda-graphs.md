@@ -1,4 +1,4 @@
-# Milestone 6 findings: a hand-written forward, a slot cache and CUDA-graph replay
+# Milestone 6 findings: a custom forward, a slot cache and CUDA-graph replay
 
 Date: 2026-11-28 (research and build in the afternoon, recorded benchmark session 21:08 to 22:59). Model:
 `Qwen/Qwen2.5-0.5B-Instruct`, float16 in every engine. RTX 5060 Laptop (8 GB), WSL2. Engine code: commit 5a1bca2
@@ -89,8 +89,8 @@ All 28 recordings are made at start-up (about 6.5 s). The token choice (argmax) 
 of the recording, so a greedy step reads back one small tensor.
 
 **Golden checks** (new policy for M6, since the forward is no longer HF's): (1) strict: the graph path is
-token-identical to the same hand-written forward run without graphs; (2) against `tests/golden/m2_greedy.json`, a
-mismatch passes only at a near-tie (top-2 logit margin <= 0.0625). The hand-written forward orders the attention
+token-identical to the same custom forward run without graphs; (2) against `tests/golden/m2_greedy.json`, a
+mismatch passes only at a near-tie (top-2 logit margin <= 0.0625). The custom forward orders the attention
 arithmetic differently from HF, so fp16 rounding differs and bit-identity with HF is not expected. Both checks pass.
 
 ## Findings
@@ -101,7 +101,7 @@ arithmetic differently from HF, so fp16 rounding differs and bit-identity with H
 *launch-bound* (the CPU issues work more slowly than the GPU finishes it). The obvious fix: write a lean forward
 with far fewer operations than the HF model.
 
-**Happened.** A lean hand-written forward took 18 to 20 ms, against 24 ms for HF. Barely faster.
+**Happened.** A lean custom forward took 18 to 20 ms, against 24 ms for HF. Barely faster.
 
 **Cause.** The cost is not per operation. Measured one at a time (`scripts/kernel_launch_cost.py`): an operation
 that launches no kernel (a view, a reshape) costs about 0.6 us; one that launches a kernel costs the CPU 10 to 15
@@ -191,7 +191,7 @@ recordings at start-up. *Estimate, not measured.*
 
 **Cause.** Only a single prompt of at most 256 tokens with no cached prefix has a recorded prefill. In the
 shared-prefix workload every request is a prefix hit (1037 tokens reused, 33 to 41 prefilled), which runs the
-hand-written prefill launch by launch, like M5. Groups of prompts that arrive together also run unrecorded (at c4
+custom prefill launch by launch, like M5. Groups of prompts that arrive together also run unrecorded (at c4
 and above on the standard workload the median prefill is 26 to 44 ms). The extra 6 ms over M5 at c1 was not broken
 down. *Hypothesis:* copying the 1037-token prefix into the prefill's cache and then the whole 1073 tokens into the
 slot.

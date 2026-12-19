@@ -14,7 +14,7 @@ because a different matmul shape changes the last bit and flips the argmax where
    - KV cache: `generate(use_cache=True)`
    - static batch: `generate` on the same left-padded batch and mask
    - continuous scheduler, one request alone: the serial KV path
-   - graph scheduler (M6, hand-written forward): the same forward run without CUDA graphs (`--no-cuda-graphs`)
+   - graph scheduler (M6, custom forward): the same forward run without CUDA graphs (`--no-cuda-graphs`)
 2. **Golden file:** against `tests/golden/m2_greedy.json` (20 prompts, 128 tokens, made by the naive loop with
    `python -m piston.golden`), a mismatch passes only if our top-2 logit margin at the first differing token is at
    most `NEAR_TIE` = 0.0625 (a few fp16 ulps at logit magnitude 16 to 32). A larger gap is a bug.
@@ -24,7 +24,7 @@ sampling and a 1.1 repetition penalty.
 
 The fp32 check: from M6 on, the strict check compares the engine with itself, and in fp16 the golden file matches
 on 13 of 20 prompts with 7 near-ties. `scripts/dtype_agreement.py` settles what those near-ties are: in fp32 every
-path, including the hand-written forward and its graph replay, is token-identical to the naive loop and to Hugging
+path, including the custom forward and its graph replay, is token-identical to the naive loop and to Hugging
 Face on all 20 prompts (`docs/findings/plan-checks.md`). Re-run it after any change to a forward pass or a cache.
 
 ## Benchmark protocol
@@ -81,5 +81,5 @@ holds the hash in the left column.
 | `56bcba7` | `2a4ffa1` | 9 | Fix M4 follow-ups: batched admission, token gaps, queue backpressure |
 | `f55bd1c` | `8452c1f` | 114 | Add piston Milestone 5: prefix caching, and a bench script for all engines |
 | `3399b55` | `405999f` | 42 | Record Milestone 5 benchmark, comparison with llama.cpp and vLLM, and findings |
-| `b9086f3` | `5a1bca2` | 96 | Add piston Milestone 6: hand-written forward, slot cache and CUDA-graph replay |
+| `b9086f3` | `5a1bca2` | 96 | Add piston Milestone 6: custom forward, slot cache and CUDA-graph replay |
 | `8fd947e` | `e649b0b` | 25 | Add scripts for the build-plan checks that were never run |

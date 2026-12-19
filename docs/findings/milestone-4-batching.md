@@ -61,7 +61,7 @@ code review, D to F from writing tests, G to I from the benchmark.
    above". The step-cost part held for static batches: in the slow phase, step median 30.8 to 35.1 ms at B=1 and
    29.7 to 40.3 ms at B=16 (three runs each; numbers in the static table below).
 2. **"`DynamicCache` is per sequence; batching needs padding, mask and position ids, or a hand-managed cache."**
-   Held. Both: padding, mask and `position_ids`, plus hand-written merge and evict on `layers[i].keys/values`. A
+   Held. Both: padding, mask and `position_ids`, plus custom merge and evict on `layers[i].keys/values`. A
    `DynamicLayer` in 5.24 keeps only `keys`, `values`, `device` and `is_initialized`; `get_seq_length` reads
    `keys.shape[-2]`. So replacing its tensors leaves no stale length behind (checked by the architecture review).
 3. **"fp16 batched results will not be bit-identical to batch 1; the near-tie rule is needed."** Held. Static

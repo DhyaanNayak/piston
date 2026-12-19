@@ -34,10 +34,10 @@ dtype, each compared with the naive loop.
 | Slot engine, no graphs | 0 | 7 |
 | Slot engine, CUDA graphs | 0 | 7 (the same seven as without graphs) |
 
-**Reading.** In fp32 every path, including the hand-written forward and its graph replay, produces the same 2,560
+**Reading.** In fp32 every path, including the custom forward and its graph replay, produces the same 2,560
 tokens as the naive loop and as Hugging Face. So the fp16 divergences are *near-ties* (two candidate tokens whose
 scores differ by less than fp16 can resolve) and not errors in the cache, the masks, the positions or the
-hand-written forward. This also closes the gap noted in `docs/benchmarking.md`: for the M6 path the strict check
+custom forward. This also closes the gap noted in `docs/benchmarking.md`: for the M6 path the strict check
 compares the engine with itself, but in fp32 the same code agrees with Hugging Face exactly.
 
 **Limit.** One request at a time for the slot engine; the continuous and graph schedulers with staggered arrivals
@@ -79,7 +79,7 @@ includes transport that Ollama's own counter does not.
 | continuous (M5 path) | 32.5 ms | 61.2 ms |
 
 On long prompts the graph path is *slower* than the M5 path: prompts above 256 tokens prefill without a recording,
-through the hand-written forward (M6 finding F). The M5 path's 32 ms floor is the launch-bound prefill.
+through the custom forward (M6 finding F). The M5 path's 32 ms floor is the launch-bound prefill.
 
 **Stall.** Eight streams are decoding; one 1,511-token request arrives. Worst gap between consecutive tokens of
 the running streams:

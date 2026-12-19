@@ -9,7 +9,7 @@ are about correctness, 4 to 6 about speed and load, 7 to 9 came from code review
 
 ## What was built
 
-- **Runner.** A hand-written loop: tokenise, run the full model on the whole sequence, take the argmax of the last
+- **Runner.** A custom loop: tokenise, run the full model on the whole sequence, take the argmax of the last
   position's logits, append, repeat. No KV cache: every new token recomputes every earlier token. Runs under
   `torch.inference_mode`. Per-request state (output ids, finish reason, cancelled flag) lives in a `Sequence`
   dataclass, not on the runner, so Milestone 4 can hold many at once.

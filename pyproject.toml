@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "piston"
 version = "0.1.0"
-description = "A hand-written mini LLM inference engine, and dyno, the load-test harness that measured it"
+description = "A PyTorch inference engine and dyno, an independent load-testing harness"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
